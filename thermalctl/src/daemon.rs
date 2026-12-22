@@ -148,6 +148,10 @@ struct Decision {
 
 fn decide(cfg: &Config, inp: &Inputs, guard: &mut bool, active_rules: &mut Vec<String>) -> Decision {
     let pick = |id: &str| cfg.find(id).unwrap_or_else(|| cfg.find(STOCK_ID).unwrap());
+    // 停用期间不进行过热保护，清除触发标记，避免界面仍显示「已触发」
+    if module_disabled() || !cfg.enabled {
+        *guard = false;
+    }
     if module_disabled() {
         return Decision { profile: pick(STOCK_ID), reason: "模块已停用".into(), rule_id: String::new() };
     }
@@ -416,6 +420,21 @@ mod tests {
         assert!(h.update(Vec::new()).is_empty());
         h.update(app());
         assert!(h.clear().is_empty() && h.update(Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn guard_clears_when_disabled() {
+        let mut cfg = Config { enabled: true, ..Default::default() };
+        let inp = |temp| Inputs { temp, screen_on: true, battery: Default::default(), foreground: Vec::new() };
+        let (mut guard, mut rules) = (false, Vec::new());
+        decide(&cfg, &inp(cfg.guard.trip), &mut guard, &mut rules);
+        assert!(guard);
+        // 回落到恢复温度之前保持触发
+        decide(&cfg, &inp(cfg.guard.release + 1.0), &mut guard, &mut rules);
+        assert!(guard);
+        cfg.enabled = false;
+        let d = decide(&cfg, &inp(cfg.guard.trip), &mut guard, &mut rules);
+        assert!(!guard && d.profile.id == STOCK_ID);
     }
 
     #[test]

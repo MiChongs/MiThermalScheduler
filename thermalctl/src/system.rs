@@ -230,16 +230,12 @@ pub fn foreground_packages() -> Vec<String> {
         }
         for pid in procs.lines() {
             let Ok(meta) = fs::metadata(format!("/proc/{pid}")) else { continue };
-            if meta.uid() % 100_000 < 10_000 {
-                continue;
-            }
-            // 输入法等可感知的后台服务也位于 top-app，按进程优先级排除
-            if read(&format!("/proc/{pid}/oom_score_adj")).trim().parse::<i32>().is_ok_and(|adj| adj >= PERCEPTIBLE_ADJ) {
+            if !is_foreground(meta.uid(), read(&format!("/proc/{pid}/oom_score_adj")).trim().parse().ok()) {
                 continue;
             }
             let Ok(cmd) = fs::read(format!("/proc/{pid}/cmdline")) else { continue };
             let name = String::from_utf8_lossy(cmd.split(|b| *b == 0).next().unwrap_or_default()).into_owned();
-            if name.is_empty() || name.contains(':') || name.starts_with('/') || out.contains(&name) {
+            if !name.contains('.') || name.contains(':') || name.starts_with('/') || out.contains(&name) {
                 continue;
             }
             out.push(name);
@@ -255,6 +251,16 @@ pub fn foreground_packages() -> Vec<String> {
 
 /// ProcessList.PERCEPTIBLE_APP_ADJ：可感知但不在前台的进程
 const PERCEPTIBLE_ADJ: i32 = 200;
+
+/// top-app 中的进程是否属于前台应用。输入法等可感知的后台服务同样位于 top-app，按进程优先级排除；
+/// 「设置」等应用使用系统 UID（1000 起），与 system_server 等常驻进程的区别在于优先级不为负数
+fn is_foreground(uid: u32, adj: Option<i32>) -> bool {
+    match uid % 100_000 {
+        0..=999 => false,
+        1000..=9999 => adj.is_some_and(|a| (0..PERCEPTIBLE_ADJ).contains(&a)),
+        _ => adj.is_none_or(|a| a < PERCEPTIBLE_ADJ),
+    }
+}
 
 const LAUNCHERS: &[&str] = &["com.miui.home", "com.miui.personalassistant", "com.android.quicksearchbox", "com.mi.android.globallauncher", "com.android.launcher3", "com.google.android.apps.nexuslauncher"];
 
@@ -276,6 +282,17 @@ pub fn refresh_rates() -> Vec<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn foreground_process() {
+        // 普通应用、设置（系统 UID）、分身应用
+        assert!(is_foreground(10278, Some(0)) && is_foreground(1000, Some(0)) && is_foreground(99_910_278, Some(0)));
+        // 输入法、system_server、SystemUI、root shell、后台的设置
+        for (uid, adj) in [(10311, 200), (1000, -900), (1000, -800), (0, 0), (1000, 905)] {
+            assert!(!is_foreground(uid, Some(adj)), "{uid} {adj}");
+        }
+        assert!(is_foreground(10278, None) && !is_foreground(1000, None));
+    }
 
     #[test]
     fn thermal_zones() {

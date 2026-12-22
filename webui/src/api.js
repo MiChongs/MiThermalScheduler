@@ -108,7 +108,13 @@ export async function previewProfile(profile, scene) {
   return ctl(`preview --file ${path}${scene ? ` --scene ${scene}` : ''}`);
 }
 
-/** 用户应用列表（优先使用 KernelSU 接口获取名称） */
+/** 有桌面图标的应用，用于补充「设置」「相机」等系统应用 */
+async function launchable() {
+  const out = await text('cmd package query-activities --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER');
+  return [...out.matchAll(/^\s*([\w.]+)\/\S+\s*$/gm)].map((m) => m[1]);
+}
+
+/** 用户应用与有桌面图标的系统应用（优先使用 KernelSU 接口获取名称） */
 export async function listApps() {
   let pkgs = [];
   try {
@@ -117,6 +123,7 @@ export async function listApps() {
     const out = await text('pm list packages -3');
     pkgs = out.split('\n').map((l) => l.replace('package:', '').trim()).filter(Boolean);
   }
+  pkgs = [...new Set([...pkgs, ...(await launchable())])];
   let infos = [];
   try {
     infos = JSON.parse(window.ksu.getPackagesInfo(JSON.stringify(pkgs)));

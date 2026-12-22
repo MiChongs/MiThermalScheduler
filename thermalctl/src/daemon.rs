@@ -211,7 +211,7 @@ fn decide(cfg: &Config, inp: &Inputs, guard: &mut bool, active_rules: &mut Vec<S
 
 pub fn describe(cfg: &Config, st: &State) -> String {
     if !st.error.is_empty() {
-        return format!("【异常】{}。已恢复系统官方温控，详情请在 WebUI 中查看。", st.error);
+        return format!("【异常】{}。详情请在 WebUI 中查看。", st.error);
     }
     if module_disabled() {
         return "【已停用】模块已停用，系统官方温控已恢复。".into();
@@ -333,7 +333,8 @@ pub fn run() -> Result<()> {
                     st.error = format!("{e:#}");
                     st.installed = 0;
                     retry.fail(&d.profile.id, Instant::now());
-                    current = Some((STOCK_ID.into(), BTreeMap::new()));
+                    // 恢复官方温控失败时不视为已切换，按间隔重试
+                    current = (d.profile.id != STOCK_ID).then(|| (STOCK_ID.into(), BTreeMap::new()));
                 }
             }
             force = false;

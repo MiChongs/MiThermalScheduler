@@ -17,7 +17,7 @@ const banner = computed(() => {
   const st = daemon.value;
   if (s.value.moduleDisabled) return { tone: '', icon: 'power_settings_new', title: '模块已停用', sub: '系统官方温控已恢复' };
   if (!s.value.daemon.running) return { tone: 'danger', icon: 'warning', title: '守护进程未运行', sub: '重启设备后自动启动，也可在设置中手动启动' };
-  if (st.error) return { tone: 'danger', icon: 'warning', title: '应用失败', sub: `已回退官方温控：${st.error}` };
+  if (st.error) return { tone: 'danger', icon: 'warning', title: '应用失败', sub: st.error };
   if (st.guard) return { tone: 'danger', icon: 'shield', title: '过热保护已触发', sub: st.reason };
   if (!s.value.enabled || st.effective === 'stock') return { tone: '', icon: 'verified', title: '官方温控', sub: s.value.enabled ? st.reason : '温控调度未启用' };
   return { tone: 'ok', icon: findProfile(baseProfile(st))?.icon || 'tune', title: st.effectiveName, sub: `${st.reason}，接管 ${st.installed} 个场景` };

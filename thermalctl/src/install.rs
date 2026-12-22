@@ -9,8 +9,9 @@ use std::fs::{self, File};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::AsRawFd;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::sleep;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 const SELINUX_LABEL: &[u8] = b"u:object_r:thermal_data_file:s0\0";
 const SYSTEM_GID: u32 = 1000;
@@ -84,18 +85,28 @@ fn write_one(name: &str, bytes: &[u8], ours: bool, immutable: bool) -> Result<()
     Ok(())
 }
 
+/// 上次重载未生效：mi_thermald 仍在使用旧配置，下次同步时需重新加载
+static STALE: AtomicBool = AtomicBool::new(false);
+
+fn decrypt_mtime() -> Option<SystemTime> {
+    fs::metadata(paths::DECRYPT_TXT).and_then(|m| m.modified()).ok()
+}
+
 /// 切换一次 sconfig 再切回，使 mi_thermald 重新读取当前场景，并校验其加载的配置
 ///
-/// 返回 mi_thermald 能否解析当前场景的配置；读不到 sconfig 时无法校验，视为通过
+/// 返回 mi_thermald 是否已加载当前场景的配置；读不到 sconfig 时无法校验，视为通过
 fn reload(plain: &BTreeMap<String, String>, stock: &Stock) -> bool {
+    let mut parsed = false;
     for _ in 0..2 {
         let Ok(cur) = system::read(paths::SCONFIG).parse::<i32>() else { return true };
-        let alt = stock.alternate(cur).to_string();
+        let target = Stock::settle(cur);
+        let alt = stock.alternate(target).to_string();
         let _ = fs::write(paths::SCONFIG, &alt);
         sleep(Duration::from_millis(800));
+        let before = decrypt_mtime();
         // 期间系统已切换到其他场景时不再写回，避免覆盖系统的选择
         if system::read(paths::SCONFIG) == alt {
-            let _ = fs::write(paths::SCONFIG, cur.to_string());
+            let _ = fs::write(paths::SCONFIG, target.to_string());
         }
         for _ in 0..20 {
             sleep(Duration::from_millis(100));
@@ -105,9 +116,11 @@ fn reload(plain: &BTreeMap<String, String>, stock: &Stock) -> bool {
                 return true;
             }
         }
+        // 内容不完全一致（例如厂商格式差异）时，确已重新加载且能够解析也视为有效；
+        // 文件未更新说明 mi_thermald 没有响应场景切换，仍在使用旧配置
+        parsed = decrypt_mtime() != before && system::read(paths::DECRYPT_TXT).starts_with('[');
     }
-    // 内容不完全一致但能够解析（例如厂商格式差异）时仍视为有效
-    system::read(paths::DECRYPT_TXT).starts_with('[')
+    parsed
 }
 
 #[derive(Default)]
@@ -118,7 +131,7 @@ pub struct Outcome {
 /// 使 /data/vendor/thermal/config 与给定的明文集合一致；空集合即恢复官方
 pub fn sync(plain: &BTreeMap<String, String>, stock: &Stock, immutable: bool) -> Result<Outcome> {
     let old = installed();
-    let mut changed = false;
+    let mut changed = STALE.load(Ordering::SeqCst);
     for name in old.iter().filter(|n| !plain.contains_key(*n)) {
         remove_one(name);
         changed = true;
@@ -139,14 +152,19 @@ pub fn sync(plain: &BTreeMap<String, String>, stock: &Stock, immutable: bool) ->
     fs::write(paths::INSTALLED, list)?;
     if changed {
         let ok = reload(plain, stock);
-        if !plain.is_empty() && !ok {
-            logln!("mi_thermald 无法解析新配置，回滚为官方温控");
+        STALE.store(!ok, Ordering::SeqCst);
+        if !ok && plain.is_empty() {
+            bail!("mi_thermald 未重新加载官方温控，稍后重试");
+        }
+        if !ok {
+            logln!("mi_thermald 未加载新配置，回滚为官方温控");
             for name in plain.keys() {
                 remove_one(name);
             }
             fs::write(paths::INSTALLED, "")?;
-            reload(&BTreeMap::new(), stock);
-            bail!("mi_thermald 无法解析生成的配置，已自动恢复官方温控");
+            let restored = reload(&BTreeMap::new(), stock);
+            STALE.store(!restored, Ordering::SeqCst);
+            bail!("mi_thermald 未能加载生成的配置，{}", if restored { "已自动恢复官方温控" } else { "且官方温控尚未恢复，请重启设备" });
         }
     }
     Ok(Outcome { count: plain.len() })

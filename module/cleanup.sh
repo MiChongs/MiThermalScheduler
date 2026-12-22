@@ -25,6 +25,8 @@ if [ -s $DATA/installed.list ]; then
     # 切换一次场景，使 mi_thermald 重新加载官方配置
     cur=$(cat $SCONFIG 2>/dev/null)
     if [ -n "$cur" ]; then
+        # 开机后系统尚未设置场景时为 -1，mi_thermald 会忽略写回的 -1，改用日常场景 0
+        [ "$cur" -lt 0 ] && cur=0
         alt=0
         [ "$cur" = 0 ] && alt=9
         echo $alt > $SCONFIG

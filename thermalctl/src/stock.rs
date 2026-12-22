@@ -175,6 +175,12 @@ impl Stock {
         self.scenes.get(file).map(|t| conf::parse(t)).unwrap_or_default()
     }
 
+    /// 重载后应写回的场景号。开机后系统尚未设置场景时 sconfig 为 -1，mi_thermald 会忽略写入的 -1，
+    /// 写回后将停留在切换用的场景，因此改为写入日常场景 0
+    pub fn settle(sconfig: i32) -> i32 {
+        sconfig.max(0)
+    }
+
     /// 与指定 sconfig 加载不同场景的另一个 sconfig，用于触发 mi_thermald 重新加载
     pub fn alternate(&self, sconfig: i32) -> i32 {
         let cur = self.scene_for(sconfig);
@@ -226,5 +232,8 @@ mod tests {
         let s = stock("[0:thermal-normal.conf]\n[9:thermal-tgame.conf]", &[("thermal-normal.conf", ""), ("thermal-tgame.conf", "")]);
         assert_eq!(s.alternate(0), 9);
         assert_eq!(s.alternate(9), 0);
+        // 开机后的 -1 改为写回日常场景，且切换用的场景与其不同
+        assert_eq!((Stock::settle(0), Stock::settle(9), Stock::settle(-1)), (0, 9, 0));
+        assert_eq!(s.alternate(Stock::settle(-1)), 9);
     }
 }

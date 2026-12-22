@@ -121,7 +121,7 @@
 | :--- | :--- | :--- | :--- |
 | Xiaomi 14 Ultra（aurora） | 骁龙 8 Gen 3 | HyperOS 4.0，Android 17 | 整机使用 |
 | Xiaomi 12S（mayfly） | 骁龙 8+ Gen 1（SM8475） | HyperOS 3.0，Android 15 | 整机使用 |
-| Xiaomi 17 Pro Max（popsicle） | 骁龙 8 Elite Gen 5（SM8850） | HyperOS 4.0，Android 17 | 仅以官方配置验证方案生成结果 |
+| Xiaomi 17 Pro Max（popsicle） | 骁龙 8 Elite Gen 5（SM8850） | HyperOS 4.0，Android 17 | 方案加载、切换与过热保护已实机验证 |
 
 CPU 簇数量、温控传感器、日常场景文件与 SIC 规则均从本机读取，其他使用 `mi_thermald` 的机型无需单独适配。天玑平台尚未实机验证。
 

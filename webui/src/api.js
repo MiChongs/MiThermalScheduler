@@ -126,11 +126,3 @@ export async function listApps() {
   const label = new Map(infos.map((i) => [i.packageName, i.appLabel]));
   return pkgs.map((p) => ({ pkg: p, label: label.get(p) || p })).sort((a, b) => a.label.localeCompare(b.label, 'zh'));
 }
-
-export function toast(msg) {
-  try {
-    window.ksu.toast(msg);
-  } catch {
-    console.log(msg);
-  }
-}

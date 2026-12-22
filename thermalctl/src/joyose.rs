@@ -306,24 +306,29 @@ fn canonical(params: &str) -> String {
 pub fn tune(params: &str, cfg: &JoyoseConfig) -> Result<String> {
     let mut root: Value = serde_json::from_str(params).context("booster_config 不是有效的 JSON")?;
     let Some(gb) = root.get_mut("game_booster") else { bail!("booster_config 缺少 game_booster") };
-    let ctx = Ctx { cfg, full: full_caps(gb) };
+    let mut full = full_caps(gb);
+    if full.is_empty() {
+        full = cfg.hw_max.clone();
+    }
+    let ctx = Ctx { cfg, full };
     walk_object(gb, &ctx, false);
     Ok(root.to_string())
 }
 
-/// 从前台场景的 end（退出恢复）命令中取出 MA 恢复值
+/// 从前台场景的 end（退出恢复）命令中取出 MA 恢复值。
+/// 通用场景（scene_config）优先；部分机型（如 12S）只在各游戏的 scene_ovrride 中提供
 fn full_caps(gb: &Value) -> Vec<u64> {
-    let scenes = gb.pointer("/booster_config/scene_config").and_then(Value::as_array);
-    for scene in scenes.into_iter().flatten() {
-        for b in scene.get("end").and_then(Value::as_array).into_iter().flatten() {
-            if let Some(cmd) = b.get("cmd").and_then(Value::as_str) {
-                if let Some(v) = parse_ma(cmd).into_iter().next() {
-                    return v;
-                }
-            }
+    fn find(v: &Value, in_end: bool) -> Option<Vec<u64>> {
+        match v {
+            Value::Object(m) => m.iter().find_map(|(k, x)| match x {
+                Value::String(s) if in_end && k == "cmd" => parse_ma(s).into_iter().next(),
+                _ => find(x, in_end || k == "end"),
+            }),
+            Value::Array(a) => a.iter().find_map(|x| find(x, in_end)),
+            _ => None,
         }
     }
-    Vec::new()
+    ["/booster_config/scene_config", "/booster_config"].iter().find_map(|p| find(gb.pointer(p)?, false)).unwrap_or_default()
 }
 
 fn parse_ma(cmd: &str) -> Vec<Vec<u64>> {
@@ -356,7 +361,8 @@ fn raise_ma(cmd: &str, ctx: &Ctx) -> String {
                 Ok(v) => {
                     let target = match ctx.cfg.cpu_mode {
                         JoyCpuMode::Max => ctx.full.get(idx).copied().unwrap_or(v),
-                        _ => ctx.cfg.cpu_floor.get(idx).copied().unwrap_or(0),
+                        // 不超过 Joyose 自身的恢复值
+                        _ => ctx.cfg.cpu_floor.get(idx).copied().unwrap_or(0).min(ctx.full.get(idx).copied().unwrap_or(u64::MAX)),
                     };
                     v.max(target).to_string()
                 }
@@ -587,8 +593,22 @@ fn map_cgame(s: &str, ctx: &Ctx) -> String {
 // 摘要
 // ---------------------------------------------------------------------------
 
-fn find_override<'a>(gb: &'a Value, name: &str) -> Option<&'a Map<String, Value>> {
-    gb.pointer("/booster_config/ovrride_config")?.as_array()?.iter().filter_map(Value::as_object).find(|o| o.get("game_name").and_then(Value::as_str) == Some(name))
+/// 王者荣耀在不同机型的配置中以代号或包名标识
+const SGAME: &[&str] = &["SGAME", "com.tencent.tmgp.sgame"];
+
+fn find_override<'a>(gb: &'a Value, names: &[&str]) -> Option<&'a Map<String, Value>> {
+    gb.pointer("/booster_config/ovrride_config")?
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_object)
+        .find(|o| o.get("game_name").and_then(Value::as_str).is_some_and(|n| names.contains(&n)))
+}
+
+/// 场景中首条 booster 命令的 MA；同一场景可能按帧率拆分为 booster#120 等
+fn scene_ma(scenes: Option<&Value>) -> Option<Vec<u64>> {
+    let scene = scenes?.as_array()?.iter().find(|s| s.get("scene_id").and_then(Value::as_i64) == Some(10001))?;
+    let cmds = |k: &str| scene.get(k)?.as_array()?.iter().find_map(|b| parse_ma(b.get("cmd")?.as_str()?).into_iter().next());
+    ["booster", "booster#120", "booster#90", "booster#60"].iter().find_map(|k| cmds(k))
 }
 
 /// 关键参数摘要：王者荣耀温控限帧与 PID、全局限帧表、通用游戏 CPU 上限
@@ -600,13 +620,9 @@ pub fn summary(params: &str) -> Value {
         Value::String(s) => serde_json::from_str(s).unwrap_or(Value::Null),
         other => other.clone(),
     });
-    let fg_ma = gb
-        .pointer("/booster_config/scene_config")
-        .and_then(Value::as_array)
-        .and_then(|a| a.iter().find(|s| s.get("scene_id").and_then(Value::as_i64) == Some(10001)))
-        .and_then(|s| s.get("booster")?.as_array()?.iter().find_map(|b| parse_ma(b.get("cmd")?.as_str()?).into_iter().next()))
-        .unwrap_or_default();
-    let sgame = find_override(gb, "SGAME");
+    let fg_ma = scene_ma(gb.pointer("/booster_config/scene_config")).unwrap_or_default();
+    let sgame = find_override(gb, SGAME);
+    let sgame_ma = sgame.and_then(|o| scene_ma(o.get("scene_ovrride"))).unwrap_or_default();
     let pid120 = sgame.and_then(|o| o.get("PID_T")).and_then(Value::as_str).and_then(|s| s.split(';').find(|x| x.starts_with("120#")).map(String::from)).unwrap_or_default();
     let df_ma: Map<String, Value> = sgame
         .and_then(|o| o.get("execute_cmd_by_df_T"))
@@ -628,6 +644,7 @@ pub fn summary(params: &str) -> Value {
         "sgamePid120": pid120,
         "sgameDfMa": df_ma,
         "foregroundMa": fg_ma,
+        "sgameMa": sgame_ma,
     })
 }
 
@@ -636,7 +653,7 @@ mod tests {
     use super::*;
 
     fn cfg(fps: JoyFpsMode, cpu: JoyCpuMode) -> JoyoseConfig {
-        JoyoseConfig { enabled: true, fps_mode: fps, fps_offset: 4.0, cpu_mode: cpu, cpu_floor: vec![2265600, 2707200, 2707200, 2745600], ceiling: None }
+        JoyoseConfig { enabled: true, fps_mode: fps, fps_offset: 4.0, cpu_mode: cpu, cpu_floor: vec![2265600, 2707200, 2707200, 2745600], hw_max: vec![], ceiling: None }
     }
 
     fn sample() -> String {
@@ -696,6 +713,26 @@ mod tests {
         let sg = &gb["booster_config"]["ovrride_config"][0];
         assert!(sg.get("PID_T").is_none());
         assert_eq!(gb["booster_config"]["scene_config"][0]["booster"][0]["cmd"], "glk#WA#1;MA#2265600,3148800,2956800,3052800;MF#0:307200");
+    }
+
+    #[test]
+    fn per_game_scenes() {
+        // 12S：3 个 CPU 簇，恢复值与前台命令只在各游戏的 scene_ovrride 中提供
+        let src = json!({ "game_booster": { "booster_config": {
+            "scene_config": [{ "scene_id": 5, "booster": [{ "cmd": "perflock#40800000_FFF#20" }] }],
+            "ovrride_config": [{ "game_name": "com.tencent.tmgp.sgame", "scene_ovrride": [{
+                "scene_id": 10001,
+                "booster": [{ "cmd": "" }],
+                "booster#120": [{ "cmd": "glk#WA#1;MA#1228800,1996800,787200;MF#0:307200" }],
+                "end": [{ "cmd": "glk#MM#307200,633600,787200;MA#1804800,2745600,2995200;WA#0" }]
+            }] }]
+        } } })
+        .to_string();
+        let ma = |c: &JoyoseConfig| summary(&tune(&src, c).unwrap())["sgameMa"].clone();
+        assert_eq!(ma(&cfg(JoyFpsMode::Stock, JoyCpuMode::Max)), json!([1804800, 2745600, 2995200]));
+        let mut c = cfg(JoyFpsMode::Stock, JoyCpuMode::Raise);
+        c.cpu_floor = vec![2016000, 2342400, 2822400];
+        assert_eq!(ma(&c), json!([1804800, 2342400, 2822400]));
     }
 
     #[test]

@@ -14,7 +14,7 @@ pub const KEYS: [&[u8; 16]; 2] = [
     &[0x6b, 0xc1, 0xbe, 0xe2, 0x2e, 0x40, 0x9f, 0x96, 0xe9, 0x3d, 0x7e, 0x11, 0x73, 0x93, 0x17, 0x2a],
 ];
 
-const PROBE: &[&str] = &["/odm/etc/thermal-normal.conf", "/vendor/etc/thermal-normal.conf"];
+const PROBE: &[&str] = &["/odm/etc/thermal-normal.conf", "/vendor/etc/thermal-normal.conf", "/odm/etc/thermal-map.conf", "/vendor/etc/thermal-map.conf"];
 
 static ACTIVE: OnceLock<usize> = OnceLock::new();
 

@@ -13,7 +13,7 @@
 ![KernelSU](https://img.shields.io/badge/KernelSU-WebUI-2E7D32?style=flat-square)
 ![Platform](https://img.shields.io/badge/平台-arm64--v8a-455A64?style=flat-square)
 ![Rust](https://img.shields.io/badge/Rust-2024-B7410E?style=flat-square&logo=rust&logoColor=white)
-![Material 3](https://img.shields.io/badge/Material-3-6750A4?style=flat-square&logo=materialdesign&logoColor=white)
+![miuix](https://img.shields.io/badge/UI-miuix-3482FF?style=flat-square)
 
 [功能](#功能) | [内置方案](#内置方案) | [安装](#安装) | [使用说明](#使用说明) | [工作原理](#工作原理) | [构建](#从源码构建) | [常见问题](#常见问题)
 
@@ -23,7 +23,7 @@
 
 ## 简介
 
-小米温控调度是运行于 KernelSU 的温控管理模块，后端使用 Rust 实现，前端为 Material 3 风格的 WebUI。
+小米温控调度是运行于 KernelSU 的温控管理模块，后端使用 Rust 实现，前端为 HyperOS（miuix）风格的 WebUI。
 
 模块通过 `mi_thermald` 的配置覆盖目录 `/data/vendor/thermal/config` 生效，不修改系统分区。温控配置在运行时以本机官方配置为基础生成，系统更新后无需重新配置。
 
@@ -39,7 +39,7 @@
 <td width="50%" valign="top">
 
 ### 方案管理
-- 8 套内置方案，涵盖续航、日常、游戏、快充等使用场景
+- 5 套内置方案：官方、清凉、均衡、性能、极限
 - 自定义方案，支持按类别调整阈值或移除规则
 - CPU 降频下限与 GPU 降频等级上限
 - 场景锁定与逐场景设置
@@ -69,14 +69,15 @@
 - 写入后校验，`mi_thermald` 无法解析时自动回滚
 - 始终保留低电量保护（BCL）与传感器定义
 - 覆盖文件被外部修改时自动恢复
+- 守护进程异常退出时自动重启
 - 停用或卸载模块后立即恢复官方温控
 
 </td>
 <td width="50%" valign="top">
 
 ### WebUI
-- 基于 Lit 与 Material 3 组件构建
-- 跟随 KernelSU 管理器的动态配色与深色模式
+- 基于 Vue 3 与 miuix 组件构建，界面风格与 HyperOS 一致
+- 跟随系统深色模式，适配系统返回手势
 - 实时显示温度、温度趋势与频率上限
 - 温控动作日志与模块日志
 - 配置导入与导出
@@ -116,7 +117,13 @@
 
 安装过程会检测设备是否受支持。设备不受支持时，安装将中止，且不会进行任何修改。
 
-已验证设备：Xiaomi 14 Ultra（aurora，骁龙 8 Gen 3，HyperOS 4.0，Android 17）
+| 设备 | 平台 | 系统 | 验证范围 |
+| :--- | :--- | :--- | :--- |
+| Xiaomi 14 Ultra（aurora） | 骁龙 8 Gen 3 | HyperOS 4.0，Android 17 | 整机使用 |
+| Xiaomi 12S（mayfly） | 骁龙 8+ Gen 1（SM8475） | HyperOS 3.0，Android 15 | 整机使用 |
+| Xiaomi 17 Pro Max（popsicle） | 骁龙 8 Elite Gen 5（SM8850） | HyperOS 4.0，Android 17 | 仅以官方配置验证方案生成结果 |
+
+CPU 簇数量、温控传感器、日常场景文件与 SIC 规则均从本机读取，其他使用 `mi_thermald` 的机型无需单独适配。天玑平台尚未实机验证。
 
 ## 安装
 
@@ -218,7 +225,7 @@ flowchart LR
   6. 场景全文覆盖
 ```
 
-传感器定义（`VIRTUAL-SENSOR` 等）与低电量保护（`BCL`）在任何方案下均保持不变。
+传感器定义（`VIRTUAL-SENSOR` 等）、低电量保护（`BCL`）与无法识别用途的平台专用规则在任何方案下均保持不变。处理后没有变化的场景不写入覆盖文件。
 
 ## 命令行
 
@@ -242,13 +249,13 @@ flowchart LR
 | `loaded` | 输出 `mi_thermald` 当前加载的配置 |
 | `decrypt <文件>`、`encrypt <输入> <输出>` | 解密或加密温控配置 |
 | `joyose status`、`apply`、`restore`、`preview` | 查看、应用、还原或预览 Joyose 配置 |
-| `daemon` | 运行守护进程（由 `service.sh` 启动） |
+| `daemon` | 运行守护进程（由 `run-daemon.sh` 启动并在异常退出时重启） |
 
 ## 目录结构
 
 ```text
 MiThermalScheduler
-├── module/              模块文件（customize、service、uninstall 等脚本）
+├── module/              模块文件（customize、service、run-daemon、uninstall 等脚本）
 ├── thermalctl/          Rust 后端与守护进程
 │   └── src/
 │       ├── crypto.rs    配置加密、解密与密钥识别
@@ -260,7 +267,7 @@ MiThermalScheduler
 │       ├── refresh.rs   应用刷新率锁定
 │       ├── joyose.rs    Joyose 配置调整
 │       └── system.rs    温度、频率、电池与前台应用读取
-├── webui/               WebUI（Lit 与 esbuild）
+├── webui/               WebUI（Vue 3、miuix-vue 与 Vite）
 ├── build.sh             构建与打包脚本
 ├── update.json          KernelSU 在线更新信息
 └── CHANGELOG.md         更新日志
@@ -274,8 +281,8 @@ MiThermalScheduler
 
 - Rust（stable）及 `aarch64-linux-android` 目标
 - Android NDK（通过 `ANDROID_NDK_HOME` 指定，或安装于 `~/Android/Sdk/ndk`）
-- Node.js 18 或更高版本
-- `zip`
+- Node.js 20.19 或更高版本
+- `zip`（缺少时使用 Python 3 打包）
 
 **构建步骤**
 
@@ -286,6 +293,14 @@ cd MiThermalScheduler
 ```
 
 构建脚本依次执行单元测试、交叉编译 `thermalctl`、构建 WebUI，并将安装包输出至 `dist/` 目录。
+
+**Windows**
+
+在 Git Bash 中运行。后端依赖 Unix 接口，单元测试需在已连接的 Android 设备上运行；未设置 `TEST_SERIAL` 时跳过。
+
+```sh
+ANDROID_HOME=/d/Android/Sdk TEST_SERIAL=<adb 序列号> ./build.sh
+```
 
 ## 常见问题
 
@@ -322,7 +337,7 @@ cd MiThermalScheduler
 <details>
 <summary><b>过热保护使用哪个温度</b></summary>
 
-使用 `mi_thermald` 的温控传感器 `VIRTUAL-SENSOR0`。该数值由电池、机身等多个传感器加权计算，接近机身温度。
+使用 `mi_thermald` 的整机温控传感器，多数机型为 `VIRTUAL-SENSOR0`，可在设置页的「关于」中查看。该数值由电池、机身等多个传感器加权计算，接近机身温度。
 </details>
 
 <details>
@@ -342,3 +357,5 @@ cd MiThermalScheduler
 ## 许可证
 
 本项目基于 [GNU General Public License v3.0](LICENSE) 发布。
+
+WebUI 使用了以下开源组件：[miuix-vue](https://www.npmjs.com/package/miuix-vue)（Apache-2.0）、[Vue](https://github.com/vuejs/core)（MIT）、[Motion for Vue](https://github.com/motiondivision/motion-vue)（MIT）与 [Material Symbols](https://github.com/google/material-design-icons)（Apache-2.0）。

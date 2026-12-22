@@ -12,13 +12,18 @@ pub struct Stock {
     pub map: BTreeMap<i32, String>,
     /// 场景文件名 -> 解密后的官方配置
     pub scenes: BTreeMap<String, String>,
+    /// 日常场景文件名，作为其他场景的参照
+    pub normal: String,
     prefixes: Vec<String>,
 }
 
-fn is_scene_file(name: &str) -> bool {
+const NORMAL: &str = "thermal-normal.conf";
+
+pub fn is_scene_file(name: &str) -> bool {
     name.starts_with("thermal-")
         && name.ends_with(".conf")
         && !name.ends_with("map.conf")
+        && name != "thermal-engine.conf"
         && !["demo-ind", "chg-only", "boost"].iter().any(|x| name.contains(x))
 }
 
@@ -29,7 +34,7 @@ pub fn scene_id(file: &str) -> &str {
 pub fn scene_label(file: &str) -> String {
     let mut id = scene_id(file);
     let mut tags = Vec::new();
-    for (pre, tag) in [("iec-", "IEC"), ("per-", "性能模式"), ("hp-", "高性能")] {
+    for (pre, tag) in [("iec-", "IEC"), ("l18a-", "L18A"), ("per-", "性能模式"), ("hp-", "高性能")] {
         if let Some(rest) = id.strip_prefix(pre) {
             id = rest;
             tags.push(tag);
@@ -64,6 +69,13 @@ pub fn scene_label(file: &str) -> String {
         "xingtie" => "星穹铁道",
         "highfps" => "高帧率",
         "cclassvideo" => "视频（C）",
+        "cmgame" => "游戏（CM）",
+        "cyuanshen" => "原神（C）",
+        "8k" => "8K 录像",
+        "sptm" => "SPTM",
+        "charge" => "充电",
+        "recharge" => "充电（Recharge）",
+        "speedometer" => "Speedometer",
         other => other,
     };
     if tags.is_empty() { base.to_string() } else { format!("{base}（{}）", tags.join("，")) }
@@ -76,6 +88,30 @@ fn read_encrypted(name: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// 场景映射表：mi_thermald 按硬件版本（ro.boot.hwversion）在 region-map 中查找专用映射表，
+/// 未匹配时依次使用 thermal-odm-map.conf 与 thermal-map.conf
+fn read_map() -> String {
+    let region = read_encrypted("thermal-region-map.conf").and_then(|t| region_map(&t, &crate::system::getprop("ro.boot.hwversion")));
+    region
+        .and_then(|f| read_encrypted(&f))
+        .or_else(|| read_encrypted("thermal-odm-map.conf"))
+        .or_else(|| read_encrypted("thermal-map.conf"))
+        .unwrap_or_default()
+}
+
+fn region_map(text: &str, hwversion: &str) -> Option<String> {
+    text.lines().filter_map(|l| l.trim().split_once(':')).find(|(v, _)| !hwversion.is_empty() && v.trim() == hwversion).map(|(_, f)| f.trim().to_string())
+}
+
+fn parse_map(text: &str) -> BTreeMap<i32, String> {
+    text.lines()
+        .filter_map(|line| {
+            let (n, f) = line.trim().trim_start_matches('[').trim_end_matches(']').split_once(':')?;
+            Some((n.trim().parse().ok()?, f.trim().to_string()))
+        })
+        .collect()
 }
 
 impl Stock {
@@ -99,29 +135,24 @@ impl Stock {
                 }
             }
         }
-        if !scenes.contains_key("thermal-normal.conf") {
-            bail!("未找到可解密的 thermal-normal.conf，设备不受支持");
+        let stock = Stock::from_parts(parse_map(&read_map()), scenes);
+        if !stock.scenes.contains_key(&stock.normal) {
+            bail!("未找到可解密的 {}，设备不受支持", stock.normal);
         }
-        let mut map = BTreeMap::new();
-        let map_text = read_encrypted("thermal-odm-map.conf").or_else(|| read_encrypted("thermal-map.conf")).unwrap_or_default();
-        for line in map_text.lines() {
-            let l = line.trim().trim_start_matches('[').trim_end_matches(']');
-            if let Some((n, f)) = l.split_once(':') {
-                if let Ok(n) = n.trim().parse() {
-                    map.insert(n, f.trim().to_string());
-                }
-            }
-        }
-        Ok(Stock::from_parts(map, scenes))
+        Ok(stock)
     }
 
     pub fn from_parts(map: BTreeMap<i32, String>, scenes: BTreeMap<String, String>) -> Stock {
-        let mut prefixes: Vec<String> = scenes.keys().filter(|f| *f != "thermal-normal.conf").map(|f| scene_id(f).to_uppercase()).collect();
+        let normal = map.get(&0).filter(|f| scenes.contains_key(*f)).cloned().unwrap_or_else(|| NORMAL.to_string());
+        // 部分机型（如 12S）的日常场景规则同样带有 NORMAL- 前缀
+        let mut prefixes: Vec<String> = scenes.keys().map(|f| scene_id(f).to_uppercase()).collect();
+        prefixes.push("NORMAL".into());
         prefixes.sort_by_key(|p| std::cmp::Reverse(p.len()));
-        Stock { map, scenes, prefixes }
+        prefixes.dedup();
+        Stock { map, scenes, normal, prefixes }
     }
 
-    /// 去掉段名中的场景前缀，例如 TGAME-SS-CPU7 -> SS-CPU7
+    /// 去掉段名中的场景前缀，例如 TGAME-SS-CPU7 -> SS-CPU7、NORMAL-SS-CPU7 -> SS-CPU7
     pub fn base_name(&self, name: &str) -> String {
         let upper = name.to_uppercase();
         for p in &self.prefixes {
@@ -137,10 +168,63 @@ impl Stock {
             .get(&sconfig)
             .filter(|f| self.scenes.contains_key(*f))
             .cloned()
-            .unwrap_or_else(|| "thermal-normal.conf".to_string())
+            .unwrap_or_else(|| self.normal.clone())
     }
 
     pub fn sections(&self, file: &str) -> Vec<conf::Section> {
         self.scenes.get(file).map(|t| conf::parse(t)).unwrap_or_default()
+    }
+
+    /// 与指定 sconfig 加载不同场景的另一个 sconfig，用于触发 mi_thermald 重新加载
+    pub fn alternate(&self, sconfig: i32) -> i32 {
+        let cur = self.scene_for(sconfig);
+        let other = |n: &i32| *n != sconfig && self.scene_for(*n) != cur;
+        [0, 7].into_iter().find(other).or_else(|| self.map.keys().copied().find(other)).unwrap_or(if sconfig == 0 { 7 } else { 0 })
+    }
+
+    /// 日常场景中控制指定设备的规则
+    pub fn normal_rule(&self, device: &str) -> Option<conf::Section> {
+        self.sections(&self.normal).into_iter().find(|s| conf::is_policy(s) && s.devices().contains(&device))
+    }
+
+    /// 整机温控传感器：日常场景中被引用最多的虚拟传感器（多数机型为 VIRTUAL-SENSOR0，
+    /// 部分新机型为 VIRTUAL-SENSOR-FORMULA）
+    pub fn main_sensor(&self) -> Option<String> {
+        let mut count: BTreeMap<String, usize> = BTreeMap::new();
+        for s in self.sections(&self.normal) {
+            if let Some(n) = s.first("sensor").filter(|n| n.starts_with("VIRTUAL")) {
+                *count.entry(n.to_string()).or_default() += 1;
+            }
+        }
+        count.into_iter().max_by_key(|(_, n)| *n).map(|(s, _)| s)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stock(map: &str, scenes: &[(&str, &str)]) -> Stock {
+        Stock::from_parts(parse_map(map), scenes.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect())
+    }
+
+    #[test]
+    fn base_names() {
+        let s = stock("[0:thermal-normal.conf]", &[("thermal-normal.conf", ""), ("thermal-per-normal.conf", ""), ("thermal-tgame.conf", "")]);
+        for n in ["NORMAL-SS-CPU4", "PER-NORMAL-SS-CPU4", "TGAME-SS-CPU4", "SS-CPU4"] {
+            assert_eq!(s.base_name(n), "SS-CPU4", "{n}");
+        }
+    }
+
+    #[test]
+    fn region_and_alternate() {
+        let region = "5.9.9:thermal-l18a-map.conf\n4.22.0:thermal-odm-in-map.conf";
+        assert_eq!(region_map(region, "5.9.9").as_deref(), Some("thermal-l18a-map.conf"));
+        assert_eq!(region_map(region, "11.9.0"), None);
+        assert_eq!(region_map(region, ""), None);
+        // 7 未映射到独立场景时改用其他场景
+        let s = stock("[0:thermal-normal.conf]\n[9:thermal-tgame.conf]", &[("thermal-normal.conf", ""), ("thermal-tgame.conf", "")]);
+        assert_eq!(s.alternate(0), 9);
+        assert_eq!(s.alternate(9), 0);
     }
 }

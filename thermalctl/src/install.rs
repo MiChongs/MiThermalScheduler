@@ -1,5 +1,6 @@
 //! 把生成的配置加密写入 /data/vendor/thermal/config，并让 mi_thermald 重新加载
 
+use crate::stock::Stock;
 use crate::{crypto, logln, paths, system};
 use anyhow::{Context, Result, bail};
 use std::collections::BTreeMap;
@@ -83,21 +84,29 @@ fn write_one(name: &str, bytes: &[u8], ours: bool, immutable: bool) -> Result<()
     Ok(())
 }
 
-/// 切换一次 sconfig 再切回，使 mi_thermald 重新读取当前场景
-pub fn reload() {
-    let cur = system::read(paths::SCONFIG);
-    if cur.is_empty() {
-        return;
+/// 切换一次 sconfig 再切回，使 mi_thermald 重新读取当前场景，并校验其加载的配置
+///
+/// 返回 mi_thermald 能否解析当前场景的配置；读不到 sconfig 时无法校验，视为通过
+fn reload(plain: &BTreeMap<String, String>, stock: &Stock) -> bool {
+    for _ in 0..2 {
+        let Ok(cur) = system::read(paths::SCONFIG).parse::<i32>() else { return true };
+        let alt = stock.alternate(cur).to_string();
+        let _ = fs::write(paths::SCONFIG, &alt);
+        sleep(Duration::from_millis(800));
+        // 期间系统已切换到其他场景时不再写回，避免覆盖系统的选择
+        if system::read(paths::SCONFIG) == alt {
+            let _ = fs::write(paths::SCONFIG, cur.to_string());
+        }
+        for _ in 0..20 {
+            sleep(Duration::from_millis(100));
+            let scene = stock.scene_for(system::sconfig());
+            let expect = plain.get(&scene).or_else(|| stock.scenes.get(&scene));
+            if expect.is_some_and(|t| t.trim() == system::read(paths::DECRYPT_TXT)) {
+                return true;
+            }
+        }
     }
-    let alt = if cur == "0" { "7" } else { "0" };
-    let _ = fs::write(paths::SCONFIG, alt);
-    sleep(Duration::from_millis(800));
-    let _ = fs::write(paths::SCONFIG, &cur);
-    sleep(Duration::from_millis(900));
-}
-
-/// mi_thermald 当前加载的配置能否被正确解析
-pub fn verify() -> bool {
+    // 内容不完全一致但能够解析（例如厂商格式差异）时仍视为有效
     system::read(paths::DECRYPT_TXT).starts_with('[')
 }
 
@@ -107,7 +116,7 @@ pub struct Outcome {
 }
 
 /// 使 /data/vendor/thermal/config 与给定的明文集合一致；空集合即恢复官方
-pub fn sync(plain: &BTreeMap<String, String>, immutable: bool) -> Result<Outcome> {
+pub fn sync(plain: &BTreeMap<String, String>, stock: &Stock, immutable: bool) -> Result<Outcome> {
     let old = installed();
     let mut changed = false;
     for name in old.iter().filter(|n| !plain.contains_key(*n)) {
@@ -129,14 +138,14 @@ pub fn sync(plain: &BTreeMap<String, String>, immutable: bool) -> Result<Outcome
     let list: String = plain.keys().map(|k| format!("{k}\n")).collect();
     fs::write(paths::INSTALLED, list)?;
     if changed {
-        reload();
-        if !plain.is_empty() && !verify() {
+        let ok = reload(plain, stock);
+        if !plain.is_empty() && !ok {
             logln!("mi_thermald 无法解析新配置，回滚为官方温控");
             for name in plain.keys() {
                 remove_one(name);
             }
             fs::write(paths::INSTALLED, "")?;
-            reload();
+            reload(&BTreeMap::new(), stock);
             bail!("mi_thermald 无法解析生成的配置，已自动恢复官方温控");
         }
     }

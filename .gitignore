@@ -4,7 +4,6 @@
 /module/webroot/
 /thermalctl/target/
 /webui/node_modules/
-/webui/src/icons.gen.js
 
 # 本地工具
 /.claude/

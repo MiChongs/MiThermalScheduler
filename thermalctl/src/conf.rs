@@ -73,7 +73,8 @@ pub fn serialize(secs: &[Section]) -> String {
     s
 }
 
-/// 可调节的规则分类；sensor（传感器定义）与 bcl（低电量保护）不在其中，始终原样保留
+/// 可调节的规则分类；sensor（传感器定义）、bcl（低电量保护）与 system（未识别的平台专用规则）
+/// 不在其中，始终原样保留
 pub const CATEGORIES: &[(&str, &str, &str)] = &[
     ("cpu", "CPU 频率", "各簇降频与 LMH 限制"),
     ("core", "关核", "高温时关闭 CPU 核心（hotplug）"),
@@ -109,8 +110,11 @@ fn device_category(d: &str) -> &'static str {
         "net"
     } else if d.starts_with("temp_state") {
         "warn"
-    } else {
+    } else if ["torch", "flash", "voice"].iter().any(|p| d.starts_with(p)) {
         "other"
+    } else {
+        // 用途不明的平台专用设备（如结温目标 dynamic_ttj、DDR 最低频率），移除可能影响硬件保护
+        "system"
     }
 }
 
@@ -129,7 +133,12 @@ pub fn category(sec: &Section) -> &'static str {
             return id;
         }
     }
-    "other"
+    "system"
+}
+
+/// 始终原样保留的规则
+pub fn is_protected(category: &str) -> bool {
+    matches!(category, "sensor" | "bcl" | "system")
 }
 
 pub fn is_policy(sec: &Section) -> bool {

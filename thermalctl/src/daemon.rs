@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::sleep;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 static RELOAD: AtomicBool = AtomicBool::new(false);
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -64,7 +64,10 @@ pub fn now() -> u64 {
 pub fn running_pid() -> Option<i32> {
     let pid: i32 = system::read(paths::PID).parse().ok()?;
     let cmd = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
-    String::from_utf8_lossy(&cmd).contains("thermalctl").then_some(pid)
+    // 进程号可能已被其他命令复用，需确认是 `thermalctl daemon`
+    let mut args = cmd.split(|b| *b == 0);
+    let bin = args.next().is_some_and(|a| String::from_utf8_lossy(a).contains("thermalctl"));
+    (bin && args.next() == Some(b"daemon")).then_some(pid)
 }
 
 pub fn notify() -> bool {
@@ -98,11 +101,6 @@ const HOLD_TICKS: u8 = 3;
 
 impl ForegroundHold {
     fn update(&mut self, now: Vec<String>) -> Vec<String> {
-        if now.is_empty() {
-            // 熄屏或无需检测时立即清空
-            self.seen.clear();
-            return now;
-        }
         for (pkg, miss) in self.seen.iter_mut() {
             *miss = if now.contains(pkg) { 0 } else { miss.saturating_add(1) };
         }
@@ -115,6 +113,30 @@ impl ForegroundHold {
         let mut out = now;
         out.extend(self.seen.iter().map(|(p, _)| p.clone()).filter(|p| !out.contains(p)).collect::<Vec<_>>());
         out
+    }
+
+    /// 熄屏或无需检测时立即清空
+    fn clear(&mut self) -> Vec<String> {
+        self.seen.clear();
+        Vec::new()
+    }
+}
+
+/// 应用失败后的重试控制：同一方案按 1、2、4…分钟递增重试（最长 30 分钟），避免反复写入与重载；
+/// 方案切换或配置变化时立即重试
+#[derive(Default)]
+struct Retry {
+    failed: Option<(String, u32, Instant)>,
+}
+
+impl Retry {
+    fn fail(&mut self, id: &str, now: Instant) {
+        let n = self.failed.as_ref().filter(|f| f.0 == id).map_or(0, |f| f.1 + 1);
+        self.failed = Some((id.to_string(), n, now));
+    }
+
+    fn blocked(&self, id: &str, now: Instant) -> bool {
+        self.failed.as_ref().is_some_and(|(f, n, at)| f == id && now.duration_since(*at) < Duration::from_secs(60 << (*n).min(5)).min(Duration::from_secs(1800)))
     }
 }
 
@@ -233,7 +255,9 @@ pub fn run() -> Result<()> {
     fs::create_dir_all(paths::DATA)?;
     if let Some(pid) = running_pid() {
         if pid != std::process::id() as i32 {
-            anyhow::bail!("守护进程已在运行（pid {pid}）");
+            // 正常退出，避免启动脚本反复重试
+            println!("守护进程已在运行（pid {pid}）");
+            return Ok(());
         }
     }
     fs::write(paths::PID, std::process::id().to_string())?;
@@ -258,6 +282,8 @@ pub fn run() -> Result<()> {
     let mut rate_ctl = refresh::Controller::default();
     let mut joy_force = true;
     let mut fg_hold = ForegroundHold::default();
+    let mut retry = Retry::default();
+    let mut was_disabled = module_disabled();
 
     while !STOP.load(Ordering::SeqCst) {
         if RELOAD.swap(false, Ordering::SeqCst) || config_mtime() != mtime {
@@ -267,9 +293,14 @@ pub fn run() -> Result<()> {
             joy_force = true;
             logln!("配置已重新加载");
         }
+        // 停用或标记卸载后立即还原 Joyose，不等待定期复核
+        if module_disabled() != was_disabled {
+            was_disabled = !was_disabled;
+            joy_force = true;
+        }
         let needs_fg = cfg.apps.iter().any(|a| a.enabled && ((cfg.enabled && !a.profile.is_empty()) || (cfg.refresh.enabled && a.refresh > 0)));
         let screen_on = system::screen_on();
-        let foreground = if needs_fg && screen_on { fg_hold.update(system::foreground_packages()) } else { fg_hold.update(Vec::new()) };
+        let foreground = if needs_fg && screen_on { fg_hold.update(system::foreground_packages()) } else { fg_hold.clear() };
         let inp = Inputs { temp: system::board_temp(), screen_on, battery: system::battery(), foreground };
         let mut d = decide(&cfg, &inp, &mut guard, &mut active_rules);
         // 充电加速：充电时（总开关开启、未触发过热保护）在当前方案之上放宽充电限流
@@ -277,18 +308,19 @@ pub fn run() -> Result<()> {
             d.profile = cfg.charge.overlay(&d.profile);
             d.reason = format!("{}，充电中", d.reason);
         }
-        let switching = current.as_ref().map(|(id, _)| id != &d.profile.id).unwrap_or(true);
+        let switching = current.as_ref().map(|(id, _)| id != &d.profile.id).unwrap_or(true) && !retry.blocked(&d.profile.id, Instant::now());
 
         if switching || force {
             let _l = install::lock()?;
             let plain = build_all(&d.profile, &stock);
-            match install::sync(&plain, cfg.immutable) {
+            match install::sync(&plain, &stock, cfg.immutable) {
                 Ok(o) => {
                     if switching {
                         logln!("切换方案：{}（{}），覆盖 {} 个场景", d.profile.name, d.reason, o.count);
                         st.since = now();
                     }
                     st.error.clear();
+                    retry = Retry::default();
                     st.installed = o.count;
                     current = Some((d.profile.id.clone(), plain));
                 }
@@ -296,6 +328,7 @@ pub fn run() -> Result<()> {
                     logln!("应用失败：{e:#}");
                     st.error = format!("{e:#}");
                     st.installed = 0;
+                    retry.fail(&d.profile.id, Instant::now());
                     current = Some((STOCK_ID.into(), BTreeMap::new()));
                 }
             }
@@ -306,7 +339,7 @@ pub fn run() -> Result<()> {
                 if !plain.is_empty() && !install::intact(plain) {
                     logln!("检测到覆盖文件被外部修改，正在恢复");
                     let _l = install::lock()?;
-                    let _ = install::sync(plain, cfg.immutable);
+                    let _ = install::sync(plain, &stock, cfg.immutable);
                     st.generation += 1;
                 }
             }
@@ -316,7 +349,7 @@ pub fn run() -> Result<()> {
         if joy_force || tick % 30 == 0 {
             joy_force = false;
             let _l = install::lock()?;
-            match joyose::sync(&cfg.joyose_effective(), module_disabled()) {
+            match joyose::sync(&cfg.joyose_effective(&system::clusters()), was_disabled) {
                 Ok(_) => st.joyose_error.clear(),
                 Err(e) => {
                     if st.joyose_error.is_empty() {
@@ -365,4 +398,41 @@ pub fn run() -> Result<()> {
     logln!("守护进程退出");
     let _ = fs::remove_file(paths::PID);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn foreground_hold() {
+        let mut h = ForegroundHold::default();
+        let app = || vec!["a".to_string()];
+        assert_eq!(h.update(app()), app());
+        // 回到桌面时前台列表为空，仍需保持 HOLD_TICKS 个周期
+        for _ in 0..HOLD_TICKS {
+            assert_eq!(h.update(Vec::new()), app());
+        }
+        assert!(h.update(Vec::new()).is_empty());
+        h.update(app());
+        assert!(h.clear().is_empty() && h.update(Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn retry_backs_off() {
+        let t = Instant::now();
+        let at = |s: u64| t + Duration::from_secs(s);
+        let mut r = Retry::default();
+        assert!(!r.blocked("a", t));
+        r.fail("a", t);
+        assert!(r.blocked("a", at(59)) && !r.blocked("a", at(60)));
+        // 切换到其他方案时立即尝试
+        assert!(!r.blocked("b", at(1)));
+        r.fail("a", at(60));
+        assert!(r.blocked("a", at(179)) && !r.blocked("a", at(180)));
+        for _ in 0..40 {
+            r.fail("a", t);
+        }
+        assert!(r.blocked("a", at(1799)) && !r.blocked("a", at(1800)));
+    }
 }

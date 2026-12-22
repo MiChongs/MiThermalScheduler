@@ -3,6 +3,7 @@
 use crate::conf::{self, Section};
 use crate::paths;
 use crate::stock::Stock;
+use crate::system::Cluster;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -59,6 +60,9 @@ impl CatRule {
 }
 
 /// 内置充电曲线：(名称, 触发温度, 解除温度, 目标值)，温度单位为毫摄氏度
+///
+/// 目标值为「档位 × 100 + 辅助档位」，档位对应的电流由机型的充电固件决定，不同机型不能通用。
+/// 此处以 14 Ultra 的档位范围（见 `CURVE_RANGE`）标定，使用时按本机官方规则换算（见 `calibrate`）
 pub const CURVES: &[(&str, &[u32], &[u32], &[u32])] = &[
     // 日常：37°C 起逐级限流，较官方（33°C 起）明显放宽
     (
@@ -89,6 +93,33 @@ pub const CURVES: &[(&str, &[u32], &[u32], &[u32])] = &[
         &[201, 302, 403, 503, 604, 804, 1006, 1208],
     ),
 ];
+
+/// 标定机型官方规则的首末档位：(分类, 首档, 末档)
+const CURVE_RANGE: &[(&str, u32, u32)] = &[("charge", 3, 15), ("wireless", 4, 15)];
+
+/// 将曲线的目标值换算到本机的档位范围；辅助档位取本机官方规则中相同或更轻档位的搭配
+fn calibrate(category: &str, target: &[u32], reference: &Section) -> Option<Vec<u32>> {
+    let stock: Vec<(u32, u32)> = reference.get("target")?.iter().filter_map(|t| t.parse::<u32>().ok()).map(|t| (t / 100, t % 100)).collect();
+    let (first, last) = (stock.iter().map(|t| t.0).min()?, stock.iter().map(|t| t.0).max()?);
+    let (_, lo, hi) = *CURVE_RANGE.iter().find(|r| r.0 == category)?;
+    if last == 0 {
+        return None;
+    }
+    if (first, last) == (lo, hi) {
+        return Some(target.to_vec());
+    }
+    let scale = (last - first) as f64 / (hi - lo) as f64;
+    Some(
+        target
+            .iter()
+            .map(|t| {
+                let level = (first as f64 + ((t / 100) as f64 - lo as f64) * scale).round().clamp(1.0, last as f64) as u32;
+                let aux = stock.iter().filter(|s| s.0 <= level).map(|s| s.1).max().unwrap_or(0);
+                level * 100 + aux
+            })
+            .collect(),
+    )
+}
 
 pub fn curve(name: &str) -> Option<(&'static [u32], &'static [u32], &'static [u32])> {
     CURVES.iter().find(|c| c.0 == name).map(|c| (c.1, c.2, c.3))
@@ -308,11 +339,32 @@ pub struct JoyoseConfig {
     /// 温控限帧门限上调值（°C）
     pub fps_offset: f64,
     pub cpu_mode: JoyCpuMode,
-    /// 各 CPU 簇的游戏频率上限下限（kHz），顺序与 Joyose 的 clusterList 一致
+    /// 各 CPU 簇的游戏频率上限下限（kHz），顺序与 Joyose 的 clusterList 一致；为空时按本机频率表取默认值
     pub cpu_floor: Vec<u64>,
+    /// 各 CPU 簇的硬件最高频率（kHz），运行时设置
+    #[serde(skip)]
+    pub hw_max: Vec<u64>,
     /// 限帧温度的放宽上限（°C），取自过热保护触发温度，运行时设置
     #[serde(skip)]
     pub ceiling: Option<f64>,
+}
+
+/// 按本机的 CPU 簇修正游戏频率下限：簇数量不符时全部取默认值，频率不在本机频率表中的单独取默认值。
+/// 默认值：小核为最高频率，其他簇为不低于最高频率 85% 的最低可用频率
+fn fit_cpu_floor(floor: &[u64], clusters: &[Cluster]) -> Vec<u64> {
+    if clusters.is_empty() {
+        return floor.to_vec();
+    }
+    let matched = floor.len() == clusters.len();
+    clusters
+        .iter()
+        .enumerate()
+        .map(|(i, c)| match floor.get(i) {
+            Some(f) if matched && (*f == 0 || c.freqs.contains(f)) => *f,
+            _ if i == 0 => c.hw,
+            _ => c.freqs.iter().copied().filter(|f| *f * 100 >= c.hw * 85).min().unwrap_or(c.hw),
+        })
+        .collect()
 }
 
 impl Default for JoyoseConfig {
@@ -322,7 +374,8 @@ impl Default for JoyoseConfig {
             fps_mode: JoyFpsMode::Relax,
             fps_offset: 4.0,
             cpu_mode: JoyCpuMode::Raise,
-            cpu_floor: vec![2_265_600, 2_707_200, 2_707_200, 2_745_600],
+            cpu_floor: Vec::new(),
+            hw_max: Vec::new(),
             ceiling: None,
         }
     }
@@ -592,7 +645,7 @@ impl Config {
             }
         }
         for p in &self.profiles {
-            if p.categories.values().any(|c| c.start != 0.0 && !(30.0..=60.0).contains(&c.start)) {
+            if p.categories.values().chain(p.game.values()).any(|c| c.start != 0.0 && !(30.0..=60.0).contains(&c.start)) {
                 bail!("方案「{}」的起控温度需在 30–60°C 之间", p.name);
             }
         }
@@ -615,9 +668,14 @@ impl Config {
         v
     }
 
-    /// 实际使用的 Joyose 调教参数（含放宽上限）
-    pub fn joyose_effective(&self) -> JoyoseConfig {
-        JoyoseConfig { ceiling: self.ceiling(), ..self.joyose.clone() }
+    /// 实际使用的 Joyose 调教参数（含放宽上限与本机 CPU 簇信息）
+    pub fn joyose_effective(&self, clusters: &[Cluster]) -> JoyoseConfig {
+        JoyoseConfig {
+            ceiling: self.ceiling(),
+            cpu_floor: fit_cpu_floor(&self.joyose.cpu_floor, clusters),
+            hw_max: clusters.iter().map(|c| c.hw).collect(),
+            ..self.joyose.clone()
+        }
     }
 
     pub fn find(&self, id: &str) -> Option<Profile> {
@@ -720,28 +778,31 @@ fn defer_temp(sec: &Section, value: f64, ceiling: Option<f64>) -> f64 {
     }
 }
 
-/// 生成内置充电曲线规则；offset 与放宽上限作用于曲线的触发温度
-fn curve_section(name: &str, rule: &CatRule, ceiling: Option<f64>) -> Option<Section> {
+/// 生成内置充电曲线规则；offset 与放宽上限作用于曲线的触发温度。
+/// reference 为本机日常场景的官方充电规则，用于确定传感器、设备与档位范围
+fn curve_section(name: &str, rule: &CatRule, ceiling: Option<f64>, category: &str, reference: &Section) -> Option<Section> {
     let (trig, clr, target) = curve(&rule.curve)?;
+    let target = calibrate(category, target, reference)?;
+    let inherit = |k: &str, default: &str| (k.to_string(), reference.get(k).cloned().unwrap_or_else(|| vec![default.to_string()]));
     let t: Vec<f64> = trig.iter().map(|v| *v as f64).collect();
     let m = TempMap::new(&t, &CatRule { start: 0.0, ..rule.clone() }, ceiling)?;
-    let s = |v: &[u32]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
     let shift = |v: &[u32]| v.iter().zip(trig).map(|(c, tr)| if *tr >= 10_000 { fmt_temp(m.map(*tr as f64) - (*tr as f64 - *c as f64)) } else { c.to_string() }).collect();
     Some(Section {
         name: name.into(),
         kv: vec![
             ("algo_type".into(), vec!["monitor".into()]),
-            ("sensor".into(), vec!["VIRTUAL-SENSOR0".into()]),
-            ("device".into(), vec!["battery".into()]),
-            ("polling".into(), vec!["2000".into()]),
+            inherit("sensor", "VIRTUAL-SENSOR0"),
+            inherit("device", "battery"),
+            inherit("polling", "2000"),
             ("trig".into(), trig.iter().map(|tr| if *tr >= 10_000 { fmt_temp(m.map(*tr as f64)) } else { tr.to_string() }).collect()),
             ("clr".into(), shift(clr)),
-            ("target".into(), s(target)),
+            ("target".into(), target.iter().map(|x| x.to_string()).collect()),
         ],
     })
 }
 
-/// template：日常场景 CPU 规则「仅保留首档」时使用的日常配置同名规则，各场景统一采用日常配置的首档
+/// template：参照规则。CPU 规则「仅保留首档」时为日常配置的同名规则，各场景统一采用日常配置的首档；
+/// 充电曲线为日常配置的官方充电规则
 fn apply_category(sec: &Section, rule: &CatRule, ceiling: Option<f64>, template: Option<&Section>) -> Option<Section> {
     match rule.mode {
         Mode::Keep => Some(sec.clone()),
@@ -769,10 +830,12 @@ fn apply_category(sec: &Section, rule: &CatRule, ceiling: Option<f64>, template:
         }
         // 有线充电曲线在场景末尾统一追加，原有规则移除；无线充电替换各规则的档位
         Mode::Curve => {
-            if conf::category(sec) != "wireless" {
+            let cat = conf::category(sec);
+            // 本机没有可参照的官方规则时保持官方，避免写入未经换算的档位
+            let Some(c) = template.and_then(|r| curve_section(&sec.name, rule, ceiling, cat, r)) else { return Some(sec.clone()) };
+            if cat != "wireless" {
                 return None;
             }
-            let c = curve_section(&sec.name, rule, ceiling)?;
             let mut out = sec.clone();
             for key in ["trig", "clr", "target"] {
                 out.set(key, c.get(key).cloned().unwrap_or_default());
@@ -816,6 +879,29 @@ fn apply_category(sec: &Section, rule: &CatRule, ceiling: Option<f64>, template:
 
 /// 内置充电曲线规则的段名
 pub const CHARGE_CURVE_NAME: &str = "MTS-CHARGE-BAT";
+
+/// 保活规则的段名
+const KEEPALIVE_NAME: &str = "MTS-KEEPALIVE";
+
+/// 保持整机温控传感器更新的规则。
+///
+/// mi_thermald 只更新被规则引用的传感器：场景中引用它的规则全部移除后，board_sensor_temp 会停在
+/// 切换前的数值，过热保护随之失效。优先使用官方的传感器采样规则；机型没有该规则时，
+/// 取一条官方规则并将触发温度设为 95°C，使其只读取温度而不触发
+fn keepalive(stock: &Stock, own: &[Section], sensor: &str) -> Option<Section> {
+    let normal = stock.sections(&stock.normal);
+    if let Some(s) = normal.iter().find(|s| s.first("device") == Some(sensor)) {
+        return Some(s.clone());
+    }
+    let usable = |s: &&Section| s.first("sensor") == Some(sensor) && s.algo() == "monitor" && s.get("reverse").is_none() && s.get("target").is_some();
+    let mut s = own.iter().chain(&normal).find(usable)?.clone();
+    s.name = KEEPALIVE_NAME.into();
+    s.set("trig", vec!["95000".into()]);
+    s.set("clr", vec!["93000".into()]);
+    let first = s.get("target")?.first()?.clone();
+    s.set("target", vec![first]);
+    Some(s)
+}
 
 /// 降频下限：把 target 中低于下限的 CPU 频率抬高到下限
 fn apply_cpu_floor(sec: &mut Section, floors: &BTreeMap<String, u64>) {
@@ -881,16 +967,23 @@ pub fn build_scene(profile: &Profile, stock: &Stock, file: &str) -> Option<Strin
     }
     let game = is_game_scene(file);
     let rule_of = |cat: &str| if game { profile.game.get(cat).or_else(|| profile.categories.get(cat)) } else { profile.categories.get(cat) };
-    let normal = if game { Vec::new() } else { stock.sections("thermal-normal.conf") };
+    let normal = stock.sections(&stock.normal);
+    let wired = stock.normal_rule("battery");
+    let wireless = stock.normal_rule("wireless_charge");
     let mut out = Vec::with_capacity(secs.len());
     for sec in secs {
         let cat = conf::category(&sec);
-        if cat == "sensor" || cat == "bcl" {
+        if conf::is_protected(cat) {
             out.push(sec);
             continue;
         }
         let base = stock.base_name(&sec.name);
-        let template = (cat == "cpu" && base.starts_with("SS-CPU")).then(|| normal.iter().find(|n| stock.base_name(&n.name) == base)).flatten();
+        let template = match cat {
+            "cpu" if !game && base.starts_with("SS-CPU") => normal.iter().find(|n| stock.base_name(&n.name) == base),
+            "charge" => wired.as_ref(),
+            "wireless" => wireless.as_ref(),
+            _ => None,
+        };
         let Some(mut sec) = (match rule_of(cat) {
             Some(rule) => apply_category(&sec, rule, profile.ceiling, template),
             None => Some(sec),
@@ -905,7 +998,8 @@ pub fn build_scene(profile: &Profile, stock: &Stock, file: &str) -> Option<Strin
                 apply_gpu_cap(&mut sec, max);
             }
         }
-        let o = profile.rules.get(&format!("{file}#{base}")).or_else(|| profile.rules.get(&format!("*#{base}")));
+        // 完整段名用于兼容 v2.4 及以前保存的修改（当时未去除 NORMAL- 前缀）
+        let o = [&base, &sec.name].iter().flat_map(|n| [format!("{file}#{n}"), format!("*#{n}")]).find_map(|k| profile.rules.get(&k));
         if let Some(o) = o {
             if o.disabled {
                 continue;
@@ -915,10 +1009,24 @@ pub fn build_scene(profile: &Profile, stock: &Stock, file: &str) -> Option<Strin
         out.push(sec);
     }
     if let Some(rule) = rule_of("charge").filter(|r| r.mode == Mode::Curve) {
-        out.extend(curve_section(CHARGE_CURVE_NAME, rule, profile.ceiling));
+        // 传感器与设备优先沿用本场景的官方规则，档位范围以日常场景为准
+        let own_rule = own.iter().find(|s| conf::is_policy(s) && s.devices().contains(&"battery"));
+        out.extend(wired.as_ref().and_then(|r| {
+            let mut c = curve_section(CHARGE_CURVE_NAME, rule, profile.ceiling, "charge", r)?;
+            if let Some(v) = own_rule.and_then(|o| o.get("sensor")) {
+                c.set("sensor", v.clone());
+            }
+            Some(c)
+        }));
     }
-    let text = conf::serialize(&out);
-    (text != conf::serialize(&own)).then_some(text)
+    // 规则未变化的场景保持官方，不因补充传感器引用而产生覆盖
+    if conf::serialize(&out) == conf::serialize(&own) {
+        return None;
+    }
+    if let Some(sensor) = stock.main_sensor().filter(|s| !out.iter().any(|x| x.first("sensor") == Some(s.as_str()))) {
+        out.extend(keepalive(stock, &own, &sensor));
+    }
+    Some(conf::serialize(&out))
 }
 
 pub fn build_all(profile: &Profile, stock: &Stock) -> BTreeMap<String, String> {
@@ -1033,13 +1141,112 @@ mod tests {
         let o = apply_category(&s, &CatRule::defer(15.0), Some(50.0), None).unwrap();
         assert_eq!((o.get("trig").unwrap()[0].as_str(), o.get("clr").unwrap()[0].as_str()), ("15000", "10000"));
         // 充电曲线
-        let c = curve_section(CHARGE_CURVE_NAME, &CatRule::curve("standard"), None).unwrap();
+        let reference = bat("300 500 700 800 900 1000 1100 1400 1500", "VIRTUAL-SENSOR0");
+        let c = curve_section(CHARGE_CURVE_NAME, &CatRule::curve("standard"), None, "charge", &reference).unwrap();
         assert_eq!(c.get("trig").unwrap()[0], "37000");
         assert_eq!(c.get("target").unwrap()[0], "100");
         let mut boosted = CatRule::curve("standard");
         boosted.offset = 4.0;
-        let c = curve_section(CHARGE_CURVE_NAME, &boosted, Some(50.0)).unwrap();
+        let c = curve_section(CHARGE_CURVE_NAME, &boosted, Some(50.0), "charge", &reference).unwrap();
         assert_eq!(c.get("trig").unwrap().last().unwrap(), "50000");
         assert_eq!(c.get("clr").unwrap()[0], "39000");
+    }
+
+    fn bat(target: &str, sensor: &str) -> Section {
+        let v = |s: &str| s.split_whitespace().map(String::from).collect::<Vec<_>>();
+        Section {
+            name: "MONITOR-BAT".into(),
+            kv: vec![("algo_type".into(), v("monitor")), ("sensor".into(), v(sensor)), ("device".into(), v("battery")), ("target".into(), v(target))],
+        }
+    }
+
+    #[test]
+    fn curve_follows_device() {
+        // 12S：官方有线档位为 7–15，曲线换算到同一范围，辅助档位取官方搭配
+        let r = bat("700 802 903 1004 1005 1106 1408 1411 1515", "VIRTUAL-SENSOR0");
+        assert_eq!(calibrate("charge", curve("standard").unwrap().2, &r).unwrap(), vec![600, 600, 700, 802, 802, 1005, 1005, 1206, 1306]);
+        // 14 Ultra：与标定范围一致，保持不变
+        let r = bat("300 500 1500", "VIRTUAL-SENSOR0");
+        assert_eq!(calibrate("charge", curve("game").unwrap().2, &r).unwrap(), curve("game").unwrap().2);
+        // 17 Pro Max：沿用本机的温控传感器
+        let r = bat("500 700 1500", "VIRTUAL-SENSOR-FORMULA");
+        let c = curve_section(CHARGE_CURVE_NAME, &CatRule::curve("standard"), None, "charge", &r).unwrap();
+        assert_eq!(c.first("sensor"), Some("VIRTUAL-SENSOR-FORMULA"));
+    }
+
+    #[test]
+    fn joyose_floor_fits_clusters() {
+        let c = |hw: u64, freqs: &[u64]| Cluster { policy: String::new(), cpus: String::new(), first: 0, cur: 0, max: hw, hw, freqs: freqs.to_vec() };
+        let cape = [c(2_016_000, &[1_804_800, 2_016_000]), c(2_745_600, &[2_227_200, 2_342_400, 2_745_600]), c(3_187_200, &[2_707_200, 2_822_400, 3_187_200])];
+        // 旧版默认值为 4 簇，与本机 3 簇不符
+        assert_eq!(fit_cpu_floor(&[2_265_600, 2_707_200, 2_707_200, 2_745_600], &cape), vec![2_016_000, 2_342_400, 2_822_400]);
+        assert_eq!(fit_cpu_floor(&[], &cape), vec![2_016_000, 2_342_400, 2_822_400]);
+        assert_eq!(fit_cpu_floor(&[1_804_800, 1, 0], &cape), vec![1_804_800, 2_342_400, 0]);
+    }
+
+    #[test]
+    fn sensor_stays_alive() {
+        let rule = |name: &str, sensor: &str, dev: &str| format!("[{name}]\nalgo_type\tmonitor\nsensor\t{sensor}\ndevice\t{dev}\npolling\t2000\ntrig\t45000\t48000\nclr\t43000\t46000\ntarget\t1\t2\n\n");
+        let build = |normal: String, scene: String| {
+            let s = Stock::from_parts([(0, "thermal-normal.conf".to_string())].into(), [("thermal-normal.conf".to_string(), normal), ("thermal-nolimits.conf".to_string(), scene)].into());
+            conf::parse(&build_scene(&builtins().into_iter().find(|p| p.id == "extreme").unwrap(), &s, "thermal-nolimits.conf").unwrap())
+        };
+        // 有官方采样规则时直接使用
+        let v0 = "VIRTUAL-SENSOR0";
+        let out = build(rule("NORMAL-MONTIOR-SENSOR0", v0, v0) + &rule("NORMAL-MONITOR-GPU", v0, "gpu"), rule("NOLIMITS-MONITOR-GPU", v0, "gpu"));
+        assert_eq!(out.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["NORMAL-MONTIOR-SENSOR0"]);
+        // 否则生成一条不会触发的规则
+        let vf = "VIRTUAL-SENSOR-FORMULA";
+        let out = build(rule("MONITOR-GPU", vf, "gpu"), rule("MONITOR-GPU", vf, "gpu"));
+        assert_eq!((out.len(), out[0].name.as_str(), out[0].first("trig")), (1, KEEPALIVE_NAME, Some("95000")));
+    }
+
+    #[test]
+    fn untouched_scene_stays_stock() {
+        let rule = |sensor: &str| format!("[NORMAL-MONITOR-GPU]\nalgo_type\tmonitor\nsensor\t{sensor}\ndevice\tgpu\npolling\t2000\ntrig\t45000\nclr\t43000\ntarget\t1\n");
+        // 官方场景不引用整机温控传感器（如 12S 的 4K 录像）时，空方案也不应产生覆盖
+        let s = Stock::from_parts([(0, "thermal-normal.conf".to_string())].into(), [("thermal-normal.conf".to_string(), rule("VIRTUAL-SENSOR0")), ("thermal-4k.conf".to_string(), rule("VIRTUAL-SENSOR1"))].into());
+        assert!(build_all(&Profile { id: "x".into(), ..Default::default() }, &s).is_empty());
+    }
+
+    /// 以真实机型的官方配置回归全部内置方案。设置 MTS_FIXTURES 为「机型/*.conf」明文目录时运行
+    #[test]
+    fn real_devices() {
+        let Ok(root) = std::env::var("MTS_FIXTURES") else { return };
+        for dev in fs::read_dir(root).unwrap().flatten() {
+            let files: BTreeMap<String, String> = fs::read_dir(dev.path())
+                .unwrap()
+                .flatten()
+                .map(|e| (e.file_name().to_string_lossy().into_owned(), fs::read_to_string(e.path()).unwrap()))
+                .filter(|(n, _)| crate::stock::is_scene_file(n))
+                .collect();
+            let stock = Stock::from_parts([(0, "thermal-normal.conf".to_string())].into(), files);
+            let sensor = stock.main_sensor().expect("温控传感器");
+            let cb = ChargeBoost { remove_sic: true, ..Default::default() };
+            for p in builtins().into_iter().filter(|p| p.id != STOCK_ID).flat_map(|p| [cb.overlay(&p), p]) {
+                for ceiling in [None, Some(50.0)] {
+                    let p = Profile { ceiling, ..p.clone() };
+                    for file in stock.scenes.keys() {
+                        let ctx = format!("{:?} {} {file}", dev.file_name(), p.id);
+                        let own = stock.sections(file);
+                        let built = build_scene(&p, &stock, file);
+                        let changed = built.is_some();
+                        let out = conf::parse(&built.unwrap_or_else(|| stock.scenes[file].clone()));
+                        assert!(!changed || out.iter().any(|s| s.first("sensor") == Some(&sensor)), "{ctx}：温控传感器无引用");
+                        for s in own.iter().filter(|s| conf::is_protected(conf::category(s))) {
+                            assert!(out.contains(s), "{ctx}：保护规则 {} 被修改", s.name);
+                        }
+                        for s in out.iter().filter(|s| s.get("device").is_some()) {
+                            let n = |k: &str| s.get(k).map(Vec::len).unwrap_or(0);
+                            assert!(n("trig") > 0 && n("trig") == n("clr") && n("trig") == n("target"), "{ctx}：{} 档位数量不一致", s.name);
+                            assert!(s.first("sensor").is_some_and(|x| !x.starts_with("VIRTUAL") || stock.sections(&stock.normal).iter().any(|d| d.name == x)), "{ctx}：{} 引用了不存在的传感器", s.name);
+                        }
+                        if p.id == "balanced" {
+                            assert!(out.iter().any(|s| s.name == CHARGE_CURVE_NAME), "{ctx}：缺少充电曲线");
+                        }
+                    }
+                }
+            }
+        }
     }
 }

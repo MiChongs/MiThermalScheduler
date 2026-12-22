@@ -11,7 +11,7 @@ fi
 if [ ! -f /vendor/bin/mi_thermald ]; then
     abort "  ✖ 未检测到 mi_thermald，本模块仅适用于小米 / Redmi 设备"
 fi
-if [ ! -f /odm/etc/thermal-normal.conf ] && [ ! -f /vendor/etc/thermal-normal.conf ]; then
+if ! ls /odm/etc/thermal-*map.conf /vendor/etc/thermal-*map.conf /odm/etc/thermal-normal.conf /vendor/etc/thermal-normal.conf 2>/dev/null | grep -q .; then
     abort "  ✖ 未找到场景温控配置，当前系统不受支持"
 fi
 

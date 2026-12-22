@@ -23,10 +23,15 @@ macro_rules! logln {
     ($($arg:tt)*) => { $crate::log_line(&format!($($arg)*)) };
 }
 
+/// 日志的后半部分，从完整的一行开始。按字节处理：中点可能落在多字节字符中间
+fn newer_half(log: &[u8]) -> &[u8] {
+    let tail = &log[log.len() / 2..];
+    tail.iter().position(|b| *b == b'\n').map_or(&[], |i| &tail[i + 1..])
+}
+
 pub fn log_line(msg: &str) {
     if fs::metadata(paths::LOG).map(|m| m.len() > 256 * 1024).unwrap_or(false) {
-        let old = fs::read_to_string(paths::LOG).unwrap_or_default();
-        let _ = fs::write(paths::LOG, &old[old.len() / 2..].split_once('\n').map(|x| x.1).unwrap_or(""));
+        let _ = fs::write(paths::LOG, newer_half(&fs::read(paths::LOG).unwrap_or_default()));
     }
     let ts = std::process::Command::new("date").arg("+%m-%d %H:%M:%S").output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
     if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(paths::LOG) {
@@ -133,7 +138,7 @@ fn apply_now() -> Result<Value> {
     let id = if cfg.enabled && !daemon::module_disabled() { cfg.active.clone() } else { STOCK_ID.into() };
     let p = cfg.find(&id).context("方案不存在")?;
     let _l = install::lock()?;
-    let o = install::sync(&build_all(&p, &stock), cfg.immutable)?;
+    let o = install::sync(&build_all(&p, &stock), &stock, cfg.immutable)?;
     Ok(json!({ "effective": p.id, "effectiveName": p.name, "installed": o.count, "daemon": false }))
 }
 
@@ -206,7 +211,12 @@ fn run(cli: Cli) -> Result<()> {
             println!("详细设置请打开 WebUI。");
         }
         Cmd::Info => {
-            let cfg = Config::load();
+            let mut cfg = Config::load();
+            let clusters = system::clusters();
+            // 按本机 CPU 簇给出实际生效的频率下限，供界面直接展示
+            cfg.joyose.cpu_floor = cfg.joyose_effective(&clusters).cpu_floor;
+            let stock = Stock::load().ok();
+            let charge_start = stock.as_ref().and_then(|s| s.normal_rule("battery")).and_then(|r| r.first("trig")?.parse::<f64>().ok()).map(|t| t / 1000.0);
             print(json!({
                 "device": {
                     "model": system::getprop("ro.product.marketname"),
@@ -221,8 +231,12 @@ fn run(cli: Cli) -> Result<()> {
                 "config": cfg,
                 "builtins": profile::builtins(),
                 "categories": conf::CATEGORIES.iter().map(|(id, name, desc)| json!({ "id": id, "name": name, "desc": desc })).collect::<Vec<_>>(),
-                "clusters": system::clusters(),
+                "clusters": clusters,
                 "gpu": system::gpu(),
+                "sensor": Some(system::board_sensor()).filter(|s| !s.is_empty()).or_else(|| stock.as_ref()?.main_sensor()),
+                "chargeStart": charge_start,
+                "hasSic": stock.as_ref().is_some_and(|s| s.scenes.keys().any(|f| s.sections(f).iter().any(|r| s.base_name(&r.name) == "SIC-BAT"))),
+                "normalScene": stock.as_ref().map(|s| s.normal.clone()),
                 "refreshRates": system::refresh_rates(),
             }));
         }
@@ -265,7 +279,8 @@ fn run(cli: Cli) -> Result<()> {
             let cfg = Config::load();
             let stock = Stock::load()?;
             let p = match (file, pid) {
-                (Some(f), _) => serde_json::from_str(&fs::read_to_string(&f)?).context("方案格式错误")?,
+                // 与实际应用一致，计入过热保护的放宽上限
+                (Some(f), _) => profile::Profile { ceiling: cfg.ceiling(), ..serde_json::from_str(&fs::read_to_string(&f)?).context("方案格式错误")? },
                 (None, Some(id)) => cfg.find(&id).context("方案不存在")?,
                 (None, None) => cfg.find(&cfg.active).context("方案不存在")?,
             };
@@ -315,10 +330,11 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Encrypt { input, output } => fs::write(output, crypto::encrypt(&fs::read(input)?))?,
         Cmd::Joyose { action } => {
             let cfg = Config::load();
+            let effective = cfg.joyose_effective(&system::clusters());
             match action {
-                JoyAction::Status => print(joyose::status(&cfg.joyose_effective())),
+                JoyAction::Status => print(joyose::status(&effective)),
                 JoyAction::Apply | JoyAction::Restore => {
-                    let mut jc = cfg.joyose_effective();
+                    let mut jc = effective.clone();
                     if matches!(action, JoyAction::Restore) {
                         jc.enabled = false;
                     }
@@ -326,11 +342,11 @@ fn run(cli: Cli) -> Result<()> {
                         let _l = install::lock()?;
                         joyose::sync(&jc, daemon::module_disabled())?
                     };
-                    print(json!({ "ok": true, "result": result, "status": joyose::status(&cfg.joyose_effective()) }));
+                    print(json!({ "ok": true, "result": result, "status": joyose::status(&effective) }));
                 }
                 JoyAction::Preview { file } => {
                     let params = fs::read_to_string(&file)?;
-                    let jc = profile::JoyoseConfig { enabled: true, ..cfg.joyose_effective() };
+                    let jc = profile::JoyoseConfig { enabled: true, ..effective };
                     let tuned = joyose::tune(&params, &jc)?;
                     print(json!({ "official": joyose::summary(&params), "tuned": joyose::summary(&tuned), "bytes": tuned.len() }));
                 }
@@ -345,5 +361,21 @@ fn main() {
     if let Err(e) = run(Cli::parse()) {
         println!("{}", json!({ "ok": false, "error": format!("{e:#}") }));
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::newer_half;
+
+    #[test]
+    fn log_trim_handles_multibyte() {
+        let line = "12-22 10:00:00 切换方案：均衡\n";
+        for pad in 0..6 {
+            let log = "x".repeat(pad) + &line.repeat(100);
+            let kept = std::str::from_utf8(newer_half(log.as_bytes())).unwrap();
+            assert!(kept.starts_with("12-22") && kept.len() < log.len() / 2 + 1);
+        }
+        assert_eq!(newer_half("无换行".as_bytes()), b"");
     }
 }

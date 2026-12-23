@@ -3,9 +3,10 @@
 use crate::stock::Stock;
 use crate::{crypto, logln, paths, system};
 use anyhow::{Context, Result, bail};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::CString;
 use std::fs::{self, File};
+use std::io::ErrorKind;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::AsRawFd;
 use std::process::{Command, Stdio};
@@ -52,16 +53,41 @@ fn chown_system(path: &str) {
     }
 }
 
-fn remove_one(name: &str) {
+/// 写入临时文件后替换目标，始终生成新文件而不改写原文件
+///
+/// 新版内核（如 17 Pro Max 的 6.12）的 f2fs 会对带有 i 属性的文件启用只读缓存，清除该属性后
+/// 仍拒绝以写方式打开原文件（EOPNOTSUPP），直到缓存被回收
+fn replace(dst: &str, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = format!("{}/.mts_tmp", dst.rsplit_once('/').map_or(".", |p| p.0));
+    let _ = fs::remove_file(&tmp);
+    let done = fs::write(&tmp, bytes)
+        .and_then(|_| {
+            chown_system(&tmp);
+            fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644))
+        })
+        .and_then(|_| {
+            label(&tmp);
+            fs::rename(&tmp, dst)
+        });
+    if done.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    done
+}
+
+/// 移除覆盖文件，存在备份时还原备份
+fn remove_one(name: &str) -> Result<()> {
     let dst = format!("{}/{name}", paths::CFG_DIR);
     chattr(&dst, "-i");
-    let _ = fs::remove_file(&dst);
     let bak = format!("{}/{name}", paths::BACKUP);
-    if fs::copy(&bak, &dst).is_ok() {
-        chown_system(&dst);
-        let _ = fs::set_permissions(&dst, fs::Permissions::from_mode(0o644));
-        label(&dst);
+    if let Ok(bytes) = fs::read(&bak) {
+        replace(&dst, &bytes).with_context(|| format!("还原 {dst} 失败"))?;
         let _ = fs::remove_file(&bak);
+        return Ok(());
+    }
+    match fs::remove_file(&dst) {
+        Err(e) if e.kind() != ErrorKind::NotFound => Err(e).with_context(|| format!("移除 {dst} 失败")),
+        _ => Ok(()),
     }
 }
 
@@ -72,16 +98,19 @@ fn write_one(name: &str, bytes: &[u8], ours: bool, immutable: bool) -> Result<()
         fs::create_dir_all(paths::BACKUP)?;
         let bak = format!("{}/{name}", paths::BACKUP);
         if fs::metadata(&bak).is_err() {
-            fs::copy(&dst, &bak)?;
+            fs::copy(&dst, &bak).with_context(|| format!("备份 {dst} 失败"))?;
         }
     }
-    fs::write(&dst, bytes).with_context(|| format!("写入 {dst} 失败"))?;
-    chown_system(&dst);
-    fs::set_permissions(&dst, fs::Permissions::from_mode(0o644))?;
-    label(&dst);
+    replace(&dst, bytes).with_context(|| format!("写入 {dst} 失败"))?;
     if immutable {
         chattr(&dst, "+i");
     }
+    Ok(())
+}
+
+fn save_installed<'a>(names: impl IntoIterator<Item = &'a String>) -> Result<()> {
+    let list: String = names.into_iter().map(|k| format!("{k}\n")).collect();
+    fs::write(paths::INSTALLED, list)?;
     Ok(())
 }
 
@@ -128,28 +157,61 @@ pub struct Outcome {
     pub count: usize,
 }
 
+/// 当前是否确为官方温控：没有遗留的覆盖文件，且 mi_thermald 已重新加载
+pub fn is_stock() -> bool {
+    installed().is_empty() && !STALE.load(Ordering::SeqCst)
+}
+
+/// 移除全部覆盖文件并恢复官方温控，返回后缀说明；未能移除的文件保留在清单中，供下次重试
+fn rollback(names: &BTreeSet<String>, stock: &Stock) -> &'static str {
+    let left: Vec<&String> = names.iter().filter(|n| remove_one(n).is_err()).collect();
+    let saved = save_installed(left.iter().copied()).is_ok();
+    let restored = reload(&BTreeMap::new(), stock) && left.is_empty() && saved;
+    STALE.store(!restored, Ordering::SeqCst);
+    if restored { "已自动恢复官方温控" } else { "且官方温控尚未恢复，稍后重试" }
+}
+
 /// 使 /data/vendor/thermal/config 与给定的明文集合一致；空集合即恢复官方
 pub fn sync(plain: &BTreeMap<String, String>, stock: &Stock, immutable: bool) -> Result<Outcome> {
-    let old = installed();
+    let old: BTreeSet<String> = installed().into_iter().collect();
     let mut changed = STALE.load(Ordering::SeqCst);
+    // 由本模块写入、失败时需要移除的文件
+    let mut ours = old.clone();
+    let mut failed = None;
     for name in old.iter().filter(|n| !plain.contains_key(*n)) {
-        remove_one(name);
         changed = true;
+        match remove_one(name) {
+            Ok(()) => {
+                ours.remove(name);
+            }
+            Err(e) => failed = Some(e),
+        }
     }
     fs::create_dir_all(paths::CFG_DIR)?;
     for (name, text) in plain {
+        if failed.is_some() {
+            break;
+        }
         let bytes = crypto::encrypt(text.as_bytes());
         let dst = format!("{}/{name}", paths::CFG_DIR);
-        let ours = old.contains(name);
-        if ours && fs::read(&dst).map(|b| b == bytes).unwrap_or(false) {
+        let own = old.contains(name);
+        if own && fs::read(&dst).map(|b| b == bytes).unwrap_or(false) {
             chattr(&dst, if immutable { "+i" } else { "-i" });
             continue;
         }
-        write_one(name, &bytes, ours, immutable)?;
         changed = true;
+        match write_one(name, &bytes, own, immutable) {
+            Ok(()) => {
+                ours.insert(name.clone());
+            }
+            Err(e) => failed = Some(e),
+        }
     }
-    let list: String = plain.keys().map(|k| format!("{k}\n")).collect();
-    fs::write(paths::INSTALLED, list)?;
+    // 中途失败时不保留新旧混合的配置，全部恢复为官方
+    if let Some(e) = failed {
+        bail!("{e:#}，{}", rollback(&ours, stock));
+    }
+    save_installed(&ours)?;
     if changed {
         let ok = reload(plain, stock);
         STALE.store(!ok, Ordering::SeqCst);
@@ -158,13 +220,7 @@ pub fn sync(plain: &BTreeMap<String, String>, stock: &Stock, immutable: bool) ->
         }
         if !ok {
             logln!("mi_thermald 未加载新配置，回滚为官方温控");
-            for name in plain.keys() {
-                remove_one(name);
-            }
-            fs::write(paths::INSTALLED, "")?;
-            let restored = reload(&BTreeMap::new(), stock);
-            STALE.store(!restored, Ordering::SeqCst);
-            bail!("mi_thermald 未能加载生成的配置，{}", if restored { "已自动恢复官方温控" } else { "且官方温控尚未恢复，请重启设备" });
+            bail!("mi_thermald 未能加载生成的配置，{}", rollback(&ours, stock));
         }
     }
     Ok(Outcome { count: plain.len() })
@@ -173,4 +229,30 @@ pub fn sync(plain: &BTreeMap<String, String>, stock: &Stock, immutable: bool) ->
 /// 检查已安装文件是否被外部修改或删除
 pub fn intact(plain: &BTreeMap<String, String>) -> bool {
     plain.iter().all(|(name, text)| fs::read(format!("{}/{name}", paths::CFG_DIR)).map(|b| b == crypto::encrypt(text.as_bytes())).unwrap_or(false))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::MetadataExt;
+
+    #[test]
+    fn replace_creates_new_file() {
+        let dir = std::env::temp_dir().join(format!("mts_replace_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let dst = dir.join("a.conf").to_string_lossy().into_owned();
+        replace(&dst, b"one").unwrap();
+        // 保持原文件打开，确认替换后原内容不变，即没有改写原文件
+        let old = File::open(&dst).unwrap();
+        replace(&dst, b"two").unwrap();
+        assert_ne!(old.metadata().unwrap().ino(), fs::metadata(&dst).unwrap().ino());
+        assert_eq!(std::io::read_to_string(old).unwrap(), "one");
+        assert_eq!(fs::read(&dst).unwrap(), b"two");
+        // 失败时不遗留临时文件
+        let busy = dir.join("d");
+        fs::create_dir_all(busy.join("x")).unwrap();
+        assert!(replace(&busy.to_string_lossy(), b"three").is_err());
+        assert!(!dir.join(".mts_tmp").exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }

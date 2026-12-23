@@ -136,7 +136,9 @@ impl Retry {
     }
 
     fn blocked(&self, id: &str, now: Instant) -> bool {
-        self.failed.as_ref().is_some_and(|(f, n, at)| f == id && now.duration_since(*at) < Duration::from_secs(60 << (*n).min(5)).min(Duration::from_secs(1800)))
+        // 恢复官方温控关系到过热保护，固定以较短间隔重试
+        let wait = |n: u32| if id == STOCK_ID { 10 } else { (60 << n.min(5)).min(1800) };
+        self.failed.as_ref().is_some_and(|(f, n, at)| f == id && now.duration_since(*at) < Duration::from_secs(wait(*n)))
     }
 }
 
@@ -331,10 +333,10 @@ pub fn run() -> Result<()> {
                 Err(e) => {
                     logln!("应用失败：{e:#}");
                     st.error = format!("{e:#}");
-                    st.installed = 0;
+                    st.installed = install::installed().len();
                     retry.fail(&d.profile.id, Instant::now());
-                    // 恢复官方温控失败时不视为已切换，按间隔重试
-                    current = (d.profile.id != STOCK_ID).then(|| (STOCK_ID.into(), BTreeMap::new()));
+                    // 仅在确已恢复官方温控时才视为官方，否则过热保护触发时会误以为无需切换
+                    current = install::is_stock().then(|| (STOCK_ID.into(), BTreeMap::new()));
                 }
             }
             force = false;
@@ -342,10 +344,9 @@ pub fn run() -> Result<()> {
         } else if tick % 15 == 0 {
             if let Some((_, plain)) = &current {
                 if !plain.is_empty() && !install::intact(plain) {
+                    // 下个周期重新应用，失败时按同样的方式处理
                     logln!("检测到覆盖文件被外部修改，正在恢复");
-                    let _l = install::lock()?;
-                    let _ = install::sync(plain, &stock, cfg.immutable);
-                    st.generation += 1;
+                    force = true;
                 }
             }
         }
@@ -454,5 +455,10 @@ mod tests {
             r.fail("a", t);
         }
         assert!(r.blocked("a", at(1799)) && !r.blocked("a", at(1800)));
+        // 恢复官方温控不延长间隔
+        for _ in 0..40 {
+            r.fail(STOCK_ID, t);
+        }
+        assert!(r.blocked(STOCK_ID, at(9)) && !r.blocked(STOCK_ID, at(10)));
     }
 }

@@ -2,7 +2,7 @@ SKIPUNZIP=0
 DATA=/data/adb/mi_thermal_m3
 
 ui_print " "
-ui_print "  小米温控调度  $(grep_prop version $MODPATH/module.prop)"
+ui_print "  Kelvin · 小米温控调度  $(grep_prop version $MODPATH/module.prop)"
 ui_print "  ------------------------------"
 
 if [ "$ARCH" != "arm64" ]; then

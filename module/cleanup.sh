@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# 小米温控调度：模块被停用、卸载或删除时清理遗留的温控覆盖文件
+# Kelvin（小米温控调度）：模块被停用、卸载或删除时清理遗留的温控覆盖文件
 # 用法：cleanup.sh [force]，force 用于卸载过程（此时模块目录仍然存在）
 MOD=/data/adb/modules/mi_thermal_m3
 DATA=/data/adb/mi_thermal_m3

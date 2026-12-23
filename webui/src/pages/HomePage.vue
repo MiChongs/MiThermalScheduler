@@ -39,7 +39,7 @@ const options = computed(() => profiles.value.map((p) => [p.id, p.name]));
 </script>
 
 <template>
-  <Page title="小米温控调度" :subtitle="`${dev.model} · ${dev.soc} · ${dev.os}`">
+  <Page title="Kelvin" :subtitle="`${dev.model} · ${dev.soc} · ${dev.os}`">
     <div class="hero">
       <MiuixCard class="hero-main" :class="banner.tone" press-feedback="sink" @click="setPage('thermal')">
         <Glyph class="hero-glyph" :name="banner.icon" :size="112" />

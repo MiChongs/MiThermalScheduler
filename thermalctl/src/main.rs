@@ -40,7 +40,7 @@ pub fn log_line(msg: &str) {
 }
 
 #[derive(Parser)]
-#[command(name = "thermalctl", version, about = "小米温控调度后端")]
+#[command(name = "thermalctl", version, about = "Kelvin 温控调度后端")]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -184,7 +184,7 @@ fn run(cli: Cli) -> Result<()> {
             let cfg = Config::load();
             let st = daemon::State::load();
             let running = daemon::running_pid().is_some();
-            println!("小米温控调度 v{}", env!("CARGO_PKG_VERSION"));
+            println!("Kelvin v{}", env!("CARGO_PKG_VERSION"));
             println!("────────────────────────────");
             println!("温控传感器   {:.1} °C", system::board_temp());
             let sc = system::sconfig();

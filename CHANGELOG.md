@@ -1,5 +1,9 @@
 # 更新日志
 
+## v2.5.4
+
+- 调整：模块更名为 Kelvin。模块 ID 与在线更新地址不变，可直接更新，已有方案与规则将保留。
+
 ## v2.5.3
 
 - 修复：在内核较新的机型（如小米 17 Pro Max）上，切换方案时可能提示「Operation not supported on transport endpoint」，新方案无法应用。

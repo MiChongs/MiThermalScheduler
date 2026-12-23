@@ -1,8 +1,8 @@
 <div align="center">
 
-# 小米温控调度
+# Kelvin
 
-**Mi Thermal Scheduler**
+**小米温控调度 · Mi Thermal Scheduler**
 
 适用于小米与 Redmi 设备的 KernelSU 温控调度模块
 
@@ -23,7 +23,7 @@
 
 ## 简介
 
-小米温控调度是运行于 KernelSU 的温控管理模块，后端使用 Rust 实现，前端为 HyperOS（miuix）风格的 WebUI。
+Kelvin（原名「小米温控调度」）是运行于 KernelSU 的温控管理模块，后端使用 Rust 实现，前端为 HyperOS（miuix）风格的 WebUI。
 
 模块通过 `mi_thermald` 的配置覆盖目录 `/data/vendor/thermal/config` 生效，不修改系统分区。温控配置在运行时以本机官方配置为基础生成，系统更新后无需重新配置。
 
@@ -130,7 +130,7 @@ CPU 簇数量、温控传感器、日常场景文件与 SIC 规则均从本机�
 1. 在 [Releases](https://github.com/MiChongs/MiThermalScheduler/releases/latest) 页面下载最新版本的 `MiThermalScheduler-vX.Y.Z.zip`。
 2. 在 KernelSU 管理器的「模块」页面选择「从本地安装」，然后选择下载的安装包。
 3. 安装完成后重启设备。
-4. 在模块列表中打开「小米温控调度」的 WebUI 进行配置。
+4. 在模块列表中打开「Kelvin」的 WebUI 进行配置。
 
 > [!NOTE]
 > 首次安装后，模块处于待机状态，在 WebUI 中启用前不会改动温控。更新模块时，已有方案与规则将保留。

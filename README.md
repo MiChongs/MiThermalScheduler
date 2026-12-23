@@ -6,9 +6,9 @@
 
 适用于小米与 Redmi 设备的 KernelSU 温控调度模块
 
-[![Release](https://img.shields.io/github/v/release/MiChongs/MiThermalScheduler?style=flat-square&color=D9653B&label=版本)](https://github.com/MiChongs/MiThermalScheduler/releases/latest)
-[![Downloads](https://img.shields.io/github/downloads/MiChongs/MiThermalScheduler/total?style=flat-square&color=8C4A2F&label=下载)](https://github.com/MiChongs/MiThermalScheduler/releases)
-[![License](https://img.shields.io/github/license/MiChongs/MiThermalScheduler?style=flat-square&color=5D4037&label=许可证)](LICENSE)
+[![Release](https://img.shields.io/github/v/release/MiChongs/Kelvin?style=flat-square&color=D9653B&label=版本)](https://github.com/MiChongs/Kelvin/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/MiChongs/Kelvin/total?style=flat-square&color=8C4A2F&label=下载)](https://github.com/MiChongs/Kelvin/releases)
+[![License](https://img.shields.io/github/license/MiChongs/Kelvin?style=flat-square&color=5D4037&label=许可证)](LICENSE)
 <br>
 ![KernelSU](https://img.shields.io/badge/KernelSU-WebUI-2E7D32?style=flat-square)
 ![Platform](https://img.shields.io/badge/平台-arm64--v8a-455A64?style=flat-square)
@@ -127,7 +127,7 @@ CPU 簇数量、温控传感器、日常场景文件与 SIC 规则均从本机�
 
 ## 安装
 
-1. 在 [Releases](https://github.com/MiChongs/MiThermalScheduler/releases/latest) 页面下载最新版本的 `MiThermalScheduler-vX.Y.Z.zip`。
+1. 在 [Releases](https://github.com/MiChongs/Kelvin/releases/latest) 页面下载最新版本的 `MiThermalScheduler-vX.Y.Z.zip`。
 2. 在 KernelSU 管理器的「模块」页面选择「从本地安装」，然后选择下载的安装包。
 3. 安装完成后重启设备。
 4. 在模块列表中打开「Kelvin」的 WebUI 进行配置。
@@ -254,7 +254,7 @@ flowchart LR
 ## 目录结构
 
 ```text
-MiThermalScheduler
+Kelvin
 ├── module/              模块文件（customize、service、run-daemon、uninstall 等脚本）
 ├── thermalctl/          Rust 后端与守护进程
 │   └── src/
@@ -287,8 +287,8 @@ MiThermalScheduler
 **构建步骤**
 
 ```sh
-git clone https://github.com/MiChongs/MiThermalScheduler.git
-cd MiThermalScheduler
+git clone https://github.com/MiChongs/Kelvin.git
+cd Kelvin
 ./build.sh
 ```
 

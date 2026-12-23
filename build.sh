@@ -47,7 +47,7 @@ echo "==> 构建 WebUI"
 
 echo "==> 打包"
 mkdir -p dist
-OUT="dist/MiThermalScheduler-${VERSION}.zip"
+OUT="dist/Kelvin-${VERSION}.zip"
 rm -f "$OUT"
 if command -v zip > /dev/null; then
     (cd module && zip -qr "../$OUT" .)

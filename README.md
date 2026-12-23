@@ -127,7 +127,7 @@ CPU 簇数量、温控传感器、日常场景文件与 SIC 规则均从本机�
 
 ## 安装
 
-1. 在 [Releases](https://github.com/MiChongs/Kelvin/releases/latest) 页面下载最新版本的 `MiThermalScheduler-vX.Y.Z.zip`。
+1. 在 [Releases](https://github.com/MiChongs/Kelvin/releases/latest) 页面下载最新版本的 `Kelvin-vX.Y.Z.zip`。
 2. 在 KernelSU 管理器的「模块」页面选择「从本地安装」，然后选择下载的安装包。
 3. 安装完成后重启设备。
 4. 在模块列表中打开「Kelvin」的 WebUI 进行配置。
